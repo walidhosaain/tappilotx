@@ -21,6 +21,7 @@ the result on screen, and only then says "Complete".**
 ## Table of contents
 
 - [What is TapPilotX?](#what-is-tappilotx)
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [How it works (architecture)](#how-it-works-architecture)
 - [How to use](#how-to-use)
@@ -65,6 +66,18 @@ completion with visible evidence.
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
+
+## Screenshots
+
+<div align="center">
+
+<img src="docs/screenshots/drawer.jpg" width="300" alt="TapPilotX drawer with chat sessions, Deep Research, Scheduled, Flows and creator links" />
+<img src="docs/screenshots/ai-provider-settings.jpg" width="300" alt="AI Provider settings with Gemini, ChatGPT, Claude, Grok, DeepSeek, OpenRouter and Custom options" />
+
+<br />
+<sub>Drawer — sessions, Deep Research, Scheduled, Flows, Memory &nbsp;·&nbsp; AI Provider settings — bring your own key for any provider</sub>
+
+</div>
 
 ## Features
 
@@ -359,6 +372,7 @@ tappilotx/
 │       ├── java/com/walid/phoneagent/   # all app code (Java)
 │       └── res/               # icons, strings, accessibility config
 ├── build/build.sh             # manual build pipeline
+├── docs/screenshots/          # README screenshots
 ├── icon-master-1024.png       # app icon master
 ├── TESTING-REPORT-v*.md       # per-version test reports
 ├── SHIZUKU-TROUBLESHOOTING.md
