@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TapPilotX</string>
+    <string name="access_desc">TapPilotX reads the current screen (text, buttons and fields) and performs taps, typing and swipes only for tasks you start in the app. It never enters passwords, OTPs or PINs, and asks before send/pay/delete type actions when confirmations are on. You can stop it anytime from the floating Stop button.</string>
+</resources>

@@ -1,0 +1,13 @@
+build/signer/
+build/work/
+*.apk
+*.apk.idsig
+*.keystore
+*.jks
+pass.txt
+local.properties
+.gradle/
+.idea/
+*.iml
+.DS_Store
+*.zip
