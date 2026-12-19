@@ -14,6 +14,8 @@ the result on screen, and only then says "Complete".**
 
 [Download APK](../../releases/latest) · [Report an issue](../../issues)
 
+✅ **Tested on a real device and working perfectly.**
+
 </div>
 
 ---
@@ -99,6 +101,14 @@ completion with visible evidence.
   screenshot for downloads, games, messages and anything else. It
   needs strong confidence and visible evidence before saying
   "Complete"; otherwise it keeps working or explains what is missing.
+- **Loop guard (v3.27)** — the same action on the same target runs at
+  most twice; copy/link actions verify the clipboard (or the "copied"
+  toast) right after tapping, and a third identical attempt is blocked
+  and replaced by a judge check + the next step. No more copy loops.
+- **Orb hold-to-talk (v3.27)** — while a task runs, hold the collapsed
+  orb for 2 seconds and speak; release to send. The spoken extra
+  command has highest priority and is done before the main task
+  resumes (say "copy hoye geche, porer step e jao" and it moves on).
 - **Autonomous recovery** — loop detection, failed-action feedback to
   the model, scroll-direction semantics, ad classification (a feed ad
   is scrolled past; only a real in-video pre-roll is skipped/waited
@@ -146,7 +156,8 @@ phone with Android Keystore. **No key is baked into the app.**
   with task history and memory.
 - **Voice input** — tap the mic and speak; speech is transcribed
   accurately to Banglish for review before sending. Wake word:
-  **"Hey CCC"**.
+  **"Hey CCC"**. Mid-task, hold the floating orb for 2 seconds to give
+  a priority extra command by voice.
 - **Deep Research** — a research mode that searches, cross-checks
   sources for credibility, and produces a report you can export.
 - **Scheduled tasks** — plan a task for later; you get an approval
