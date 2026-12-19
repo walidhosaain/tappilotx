@@ -115,8 +115,8 @@ public class AgentService extends Service implements VoiceController.Host {
     private volatile String pendingVoiceTask = null;
     private Button overlayMicBtn; // v3.27: removed from panel (kept null)
     private volatile String priorityExtra = ""; // v3.27 highest-priority extra command
-    private volatile boolean orbHoldArmed = false;
-    private Runnable orbHoldRunnable;
+    private long lastOrbTapAt = 0; // v3.29 double-tap voice command
+    private Runnable orbSingleTapRunnable;
     private Thread worker;
     private WindowManager wm;
     private View overlayView;
@@ -194,7 +194,7 @@ public class AgentService extends Service implements VoiceController.Host {
         + "text=go|done|send|next|enter as fits. key_event with text=enter is the same as "
         + "ime_action enter. Never look for a keyboard search button to click.\n"
         + "- USER EXTRA COMMAND (HIGHEST PRIORITY, v3.27): if the prompt contains a "
-        + "PRIORITY EXTRA COMMAND (spoken by the user mid-task, orb long-press), do "
+        + "PRIORITY EXTRA COMMAND (spoken by the user mid-task, orb double-tap), do "
         + "THAT first, before the main task. If it says something is already done "
         + "(e.g. 'copy hoye geche, porer step e jao' = copy is done, go to the next "
         + "step), believe it: do NOT repeat that action, move to the next step of "
@@ -681,15 +681,21 @@ public class AgentService extends Service implements VoiceController.Host {
         int escapeStage = 0;
         int sameScreenSteps = 0;
         int lastScreenHash = 0;
-        // v3.27 repeat loop guard: keyed on action+target (NOT screen
-        // hash — copy menus/toasts change the screen, which used to
-        // clear sigCounts and let Copy loop forever). Same action max
-        // 2 in the recent window (copy-like: max 2 in the whole task),
-        // then judge/next-step, never a 3rd identical execution.
+        // v3.27 repeat loop guard, v3.28 audit fix: COPY-like actions
+        // stay screen-independent (copy menus/toasts change the screen,
+        // which used to clear sigCounts and let Copy loop forever; max
+        // 2 EXECUTED copy taps in the whole task). Other actions are
+        // keyed on action+target+index/coords+screen, so legitimate
+        // repeats on a changed screen (scrolling, Next, different
+        // same-label elements, different coordinate taps) are NOT
+        // banned as loops. Scroll/swipe/ime/key repeats keep their
+        // existing streak + same-screen loop-escape guards.
         java.util.Deque<String> recentActionKeys = new java.util.ArrayDeque<>();
         Set<String> repeatBanned = new HashSet<>();
-        int copyActionCount = 0;
+        int copyActionCount = 0; // executed copy taps only (v3.28)
         boolean copyVerified = false;
+        String clipboardBaseline = null; // clipboard before first copy
+        boolean clipboardBaselineSet = false;
         priorityExtra = "";
         int youtubeFeedScrolls = 0;
         int scrollDownStreak = 0; // v3.7: across changing screens too
@@ -738,6 +744,11 @@ public class AgentService extends Service implements VoiceController.Host {
                 if (!waitWhilePaused()) { log("⏹ Stopped."); return; }
                 progressStep = step;
                 if (stopRequested) { log("⏹ Stopped."); return; }
+                // v3.28: a pending orb extra command outranks the
+                // deterministic fast paths / judge below — skip them
+                // this step so the extra command is drained into the
+                // prompt and done FIRST, then the main task resumes.
+                boolean extraPending = !extraCommands.isEmpty();
                 String screen = access.snapshot();
                 String fg = access.foregroundPackage();
 
@@ -747,7 +758,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 //  - FEED/SEARCH Sponsored card: NOT a video ad, NO Skip
                 //    exists — scroll_down past it to the real results.
                 //    (v3.4 waited in front of feed ads: the stuck bug.)
-                if (isYouTube(fg)) {
+                if (isYouTube(fg) && !extraPending) {
                     String adState = youtubeAdState(access);
                     if ("skip".equals(adState)) {
                         PhoneAccessService.Element skip = findSkipAd(access);
@@ -801,7 +812,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // exact requested app already visible (often FIRST, no
                 // sponsored label) -> open it / tap Install DIRECTLY.
                 // Never scroll past a visible exact match.
-                if (isPlayStore(fg) && isInstallTask(task)
+                if (isPlayStore(fg) && isInstallTask(task) && !extraPending
                         && !psAutoHashes.contains(screen.hashCode())) {
                     List<String> psWords = requestedNameWords(task);
                     PhoneAccessService.Element exact = psWords.isEmpty() ? null
@@ -876,7 +887,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 }
 
                 // v3.25: provably done? Finish now, no extra LLM step.
-                if (step > 1) {
+                if (step > 1 && !extraPending) {
                     String doneNow = deterministicComplete(task, access, fg);
                     if (doneNow != null) {
                         log("🎉 Complete: " + doneNow);
@@ -892,7 +903,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // v3.25: periodic judge — if the task already finished
                 // (download done, in game, firing, song playing...) stop
                 // and say complete instead of taking more actions.
-                if (step >= 4 && step % 4 == 0) {
+                if (step >= 4 && step % 4 == 0 && !extraPending) {
                     String judged = judgeComplete(llm, task, doneCheck, access);
                     if (judged != null && judged.startsWith("VERIFIED")) {
                         log("🎉 Complete: " + judged.substring(11).trim());
@@ -972,12 +983,28 @@ public class AgentService extends Service implements VoiceController.Host {
                 while ((extraCmd = extraCommands.poll()) != null) {
                     priorityExtra = extraCmd;
                     String low0 = extraCmd.toLowerCase(Locale.US);
+                    // v3.28: "copy hoye geche, porer step e jao" bans
+                    // re-copy; "copy kore porer step e jao" (do copy,
+                    // then next) must NOT — so porer/next step alone is
+                    // no longer a done trigger, done-words are.
                     if ((low0.contains("copy") || low0.contains("link"))
                             && (low0.contains("hoye geche") || low0.contains("hoye gese")
-                                || low0.contains("done") || low0.contains("porer step")
-                                || low0.contains("next step") || low0.contains("bad dao")
-                                || low0.contains("baad dao")))
+                                || low0.contains("hoyechhe") || low0.contains("hoyeche")
+                                || low0.contains("hoise") || low0.contains("hoyse")
+                                || low0.contains("done") || low0.contains("sesh")
+                                || low0.contains("shesh") || low0.contains("complete")
+                                || low0.contains("bad dao") || low0.contains("baad dao")
+                                || low0.contains("skip")))
                         copyVerified = true; // user says copy done: ban re-copy
+                    else if ((low0.contains("copy") || low0.contains("link"))
+                            && (low0.contains("abar") || low0.contains("again")
+                                || low0.contains("koro") || low0.contains("kor ")))
+                        // v3.28: user explicitly asks to copy (again) —
+                        // highest priority overrides the re-copy ban, so
+                        // a second distinct copy in one task is possible
+                        // when he asks for it.
+                        { copyVerified = false; copyActionCount = 0;
+                          clipboardBaselineSet = false; }
                     history.add("PRIORITY EXTRA COMMAND (user, mid-task, do FIRST): \""
                         + clip(extraCmd) + "\"");
                     log("🎙 Extra command (priority): " + extraCmd);
@@ -1177,18 +1204,42 @@ public class AgentService extends Service implements VoiceController.Host {
                     scrollDownStreak = 0;
                 }
 
-                // --- v3.27 repeat loop guard (copy/link + any action) ---
-                // Same action+target at most 2x; a 3rd identical proposal
-                // is never executed: verify clipboard/screen, ask the
-                // judge, then force the NEXT step / different strategy.
+                // --- v3.27 repeat loop guard, v3.28 audit fix ---
+                // Copy-like: screen-independent, max 2 EXECUTED taps in
+                // the whole task, 3rd never executed. Other actions:
+                // same action+target+place on the SAME screen at most
+                // 2x in the recent window, then judge/next step. A
+                // changed screen (progress) or a different place is a
+                // legitimate repeat, not a loop.
+                if (!extraCommands.isEmpty()) {
+                    // v3.28: extra command arrived while the LLM was
+                    // thinking — do NOT execute this in-flight proposal
+                    // (e.g. one more Copy tap). Next step drains it at
+                    // the top of the prompt and does it FIRST.
+                    log("🎙 Extra command received — pausing this step, doing that first.");
+                    history.add("Step " + step + ": proposed " + action
+                        + " NOT executed — a PRIORITY EXTRA COMMAND arrived "
+                        + "mid-step and must be done first; then resume the task.");
+                    recordStep(stepLabel, "failed");
+                    sleep(300);
+                    continue;
+                }
                 {
-                    String rTarget = (targetLabel0 == null ? "" : targetLabel0)
+                    String rTarget = (targetLabel0 == null || targetLabel0.trim().isEmpty()
+                            ? a.optString("target", "") : targetLabel0)
                         .trim().toLowerCase(Locale.US);
-                    String rKey = action + "|" + rTarget + "|"
-                        + (text == null ? "" : text.trim().toLowerCase(Locale.US))
-                        + "|" + a.optString("app", "").toLowerCase(Locale.US);
                     boolean copyLike = isCopyLike(action, rTarget, reason, text);
-                    boolean executable = isExecutable(action)
+                    int rX = el0 != null ? el0.bounds.centerX() : (int) a.optDouble("x");
+                    int rY = el0 != null ? el0.bounds.centerY() : (int) a.optDouble("y");
+                    String rKey = action + "|" + rTarget + "|" + index
+                        + "|" + (rX / 48) + "," + (rY / 48) + "|"
+                        + (text == null ? "" : text.trim().toLowerCase(Locale.US))
+                        + "|" + a.optString("app", "").toLowerCase(Locale.US)
+                        + (copyLike ? "|copy" : "|" + screen.hashCode());
+                    boolean repeatable = action.startsWith("scroll")
+                        || action.equals("swipe") || action.equals("ime_action")
+                        || action.equals("key_event");
+                    boolean executable = isExecutable(action) && !repeatable
                         && !action.equals("wait") && !action.equals("done")
                         && !action.equals("ask_user") && !action.equals("confirm");
                     if (executable && copyLike && copyVerified) {
@@ -1200,26 +1251,38 @@ public class AgentService extends Service implements VoiceController.Host {
                         sleep(400);
                         continue;
                     }
+                    if (executable && copyLike && !clipboardBaselineSet) {
+                        clipboardBaseline = clipboardText();
+                        clipboardBaselineSet = true;
+                    }
                     if (executable) {
                         int inWindow = 0;
                         for (String k : recentActionKeys) if (k.equals(rKey)) inWindow++;
-                        boolean overLimit = repeatBanned.contains(rKey)
+                        boolean alreadyBanned = repeatBanned.contains(rKey);
+                        boolean overLimit = alreadyBanned
                             || inWindow >= 2 || (copyLike && copyActionCount >= 2);
                         if (overLimit) {
                             repeatBanned.add(rKey);
                             log("🔁 Loop guard: \"" + action + "\" on \""
-                                + clip(targetLabel0) + "\" already done 2x — "
+                                + clip(rTarget) + "\" already done 2x — "
                                 + "not repeating; verifying + next step.");
                             String clipNow = clipboardText();
-                            if (copyLike && clipNow != null && !clipNow.trim().isEmpty()) {
+                            // v3.28: a non-empty clipboard alone proves
+                            // nothing (stale content) — it must have
+                            // CHANGED since before the first copy tap.
+                            if (copyLike && clipNow != null && !clipNow.trim().isEmpty()
+                                    && !clipNow.equals(clipboardBaseline)) {
                                 copyVerified = true;
                                 history.add("Step " + step + ": LOOP GUARD — copy "
-                                    + "VERIFIED, clipboard already holds the copied "
-                                    + "text/link. Copying is DONE; never tap Copy "
-                                    + "again, go to the NEXT step.");
+                                    + "VERIFIED, the clipboard changed after the copy "
+                                    + "tap and holds the copied text/link. Copying is "
+                                    + "DONE; never tap Copy again, go to the NEXT step.");
                             } else {
-                                String judged = judgeComplete(llm, task, doneCheck, access);
-                                if (judged != null && judged.startsWith("VERIFIED")) {
+                                String judged = alreadyBanned
+                                    ? "already banned (judge skipped)"
+                                    : judgeComplete(llm, task, doneCheck, access);
+                                if (!alreadyBanned && judged != null
+                                        && judged.startsWith("VERIFIED")) {
                                     log("🎉 Complete: " + judged.substring(11).trim());
                                     finishedStatus = "done";
                                     updateOverlay("🎉 Complete");
@@ -1227,7 +1290,7 @@ public class AgentService extends Service implements VoiceController.Host {
                                     return;
                                 }
                                 history.add("Step " + step + ": LOOP GUARD — \""
-                                    + action + "\" on \"" + clip(targetLabel0)
+                                    + action + "\" on \"" + clip(rTarget)
                                     + "\" was already executed 2 times and is now "
                                     + "BANNED. Judge: " + (judged == null ? "unavailable" : judged)
                                     + ". Do the NEXT different step / different "
@@ -1240,7 +1303,10 @@ public class AgentService extends Service implements VoiceController.Host {
                         }
                         recentActionKeys.addLast(rKey);
                         while (recentActionKeys.size() > 8) recentActionKeys.pollFirst();
-                        if (copyLike) copyActionCount++;
+                        // copyActionCount increments only after a copy
+                        // tap actually executes (below), so proposals
+                        // blocked by confirm/pre-tap checks do not burn
+                        // the 2-copy budget.
                     }
                 }
 
@@ -1551,6 +1617,18 @@ public class AgentService extends Service implements VoiceController.Host {
                     fg = access.foregroundPackage();
                 }
 
+                // v3.28 last-moment priority check: an extra command
+                // that arrived during confirm/cursor-glide still wins
+                // over executing this proposal.
+                if (!extraCommands.isEmpty()) {
+                    log("🎙 Extra command received — not executing this step, doing that first.");
+                    history.add("Step " + step + ": proposed " + action
+                        + " NOT executed — a PRIORITY EXTRA COMMAND arrived "
+                        + "before execution and must be done first; then resume.");
+                    recordStep(stepLabel, "failed");
+                    sleep(300);
+                    continue;
+                }
                 boolean stepFailed = false;
                 switch (action) {
                     case "done": {
@@ -1611,27 +1689,43 @@ public class AgentService extends Service implements VoiceController.Host {
                             + (index >= 0 ? " [" + index + "]" : "")
                             + (!text.isEmpty() ? " \"" + clip(text) + "\"" : "")
                             + " -> " + result);
-                        // v3.27 copy verify: clipboard/screen proof right
-                        // after a Copy tap, so it is never repeated blind.
-                        if (isCopyLike(action, targetLabel0, reason, text)
-                                && !result.startsWith("FAILED")) {
-                            sleep(500);
-                            String clipAfter = clipboardText();
-                            String afterScr = "";
-                            try { afterScr = access.snapshot().toLowerCase(Locale.US); }
-                            catch (Exception ignored) {}
-                            boolean toast = afterScr.contains("copied")
-                                || afterScr.contains("link copied");
-                            if ((clipAfter != null && !clipAfter.trim().isEmpty()) || toast) {
-                                copyVerified = true;
-                                log("✓ Copy verified (clipboard/toast) — will not copy again.");
-                                history.add("COPY VERIFIED: clipboard/toast confirms the "
-                                    + "copy succeeded. Copying is DONE — do NOT tap "
-                                    + "Copy again; go to the next step.");
-                            } else {
-                                history.add("Copy tapped but clipboard not confirmed yet "
-                                    + "— verify with action=clipboard before any repeat; "
-                                    + "max 2 copy taps total.");
+                        // v3.27 copy verify, v3.28 audit fix: count only
+                        // EXECUTED copy taps, and verify by clipboard
+                        // CHANGE from the pre-copy baseline (or a copied
+                        // toast) — stale clipboard content alone is not
+                        // proof the tap worked.
+                        String copyTarget = targetLabel0 == null
+                                || targetLabel0.trim().isEmpty()
+                            ? a.optString("target", "") : targetLabel0;
+                        if (isCopyLike(action, copyTarget, reason, text)
+                                && !action.equals("clipboard_set")) {
+                            copyActionCount++;
+                            if (!result.startsWith("FAILED")) {
+                                sleep(500);
+                                String clipAfter = clipboardText();
+                                String afterScr = "";
+                                try { afterScr = access.snapshot().toLowerCase(Locale.US); }
+                                catch (Exception ignored) {}
+                                boolean toast = afterScr.contains("copied")
+                                    || afterScr.contains("link copied");
+                                boolean changed = clipAfter != null
+                                    && !clipAfter.trim().isEmpty()
+                                    && !clipAfter.equals(clipboardBaseline);
+                                if (changed || toast) {
+                                    copyVerified = true;
+                                    log("✓ Copy verified (clipboard changed/toast) — will not copy again.");
+                                    history.add("COPY VERIFIED: the clipboard changed "
+                                        + "after the copy tap (or a copied toast showed), "
+                                        + "so copying succeeded. Copying is DONE — do "
+                                        + "NOT tap Copy again; go to the next step.");
+                                } else {
+                                    history.add("Copy tapped but the clipboard did not "
+                                        + "change from before the tap — it may already "
+                                        + "hold the needed link/text, or the tap missed. "
+                                        + "Verify the content with action=clipboard "
+                                        + "before any repeat; max 2 executed copy taps "
+                                        + "total, then move to the next step.");
+                                }
                             }
                         }
                         if (result.startsWith("FAILED")) {
@@ -2624,7 +2718,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 panel.setPadding(pad, pad, pad, pad);
                 overlayText = Ui.text(this, status, 14, Ui.TEXT, true);
                 panel.addView(overlayText);
-                TextView collapseHint = Ui.text(this, "Tap panel = small orb · hold orb 2s = voice command · drag = move",
+                TextView collapseHint = Ui.text(this, "Tap panel = small orb · double-tap orb = voice command · drag = move",
                     11, Ui.FAINT, false);
                 panel.addView(collapseHint);
                 android.widget.FrameLayout track = new android.widget.FrameLayout(this);
@@ -2661,8 +2755,8 @@ public class AgentService extends Service implements VoiceController.Host {
                 stop.setOnClickListener(v -> stopAllNow("overlay Stop button"));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, -2, 1f);
                 blp.setMargins(Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4), 0);
-                // v3.27: no Command button in the panel (Walid) — voice
-                // extra command = hold the collapsed orb 2s, speak, release.
+                // v3.29: no Command button / no tap-hold (Walid) — voice
+                // extra command = double-tap collapsed orb, speak.
                 overlayMicBtn = null;
                 btns.addView(overlayPauseBtn, blp);
                 btns.addView(stop, blp);
@@ -2855,27 +2949,12 @@ public class AgentService extends Service implements VoiceController.Host {
                     startTouch[0] = e.getRawX(); startTouch[1] = e.getRawY();
                     downAt[0] = System.currentTimeMillis();
                     dragged[0] = false;
-                    // v3.27: hold collapsed orb 2s -> mic on, listen until
-                    // release; the spoken extra command outranks main task.
-                    if (!isPanel && overlayCollapsed && !overlayRecording) {
-                        orbHoldArmed = true;
-                        if (orbHoldRunnable != null)
-                            main.removeCallbacks(orbHoldRunnable);
-                        orbHoldRunnable = () -> {
-                            if (orbHoldArmed && !dragged[0] && overlayCollapsed)
-                                startOrbHoldCommand();
-                        };
-                        main.postDelayed(orbHoldRunnable, 2000);
-                    }
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     float dx = e.getRawX() - startTouch[0];
                     float dy = e.getRawY() - startTouch[1];
                     if (Math.abs(dx) > Ui.dp(this, 8) || Math.abs(dy) > Ui.dp(this, 8)) {
                         dragged[0] = true;
-                        orbHoldArmed = false; // drag cancels hold-to-talk arm
-                        if (orbHoldRunnable != null)
-                            main.removeCallbacks(orbHoldRunnable);
                     }
                     if (dragged[0]) {
                         lp.x = startXY[0] + (int) dx;
@@ -2888,22 +2967,36 @@ public class AgentService extends Service implements VoiceController.Host {
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    orbHoldArmed = false;
-                    if (orbHoldRunnable != null)
-                        main.removeCallbacks(orbHoldRunnable);
-                    if (overlayRecording && !isPanel) {
-                        // v3.27: release = stop listening, transcribe now.
-                        stopOrbHoldCommand();
-                        return true;
-                    }
                     if (!dragged[0] && System.currentTimeMillis() - downAt[0] < 400
                             && e.getAction() == MotionEvent.ACTION_UP) {
-                        overlayCollapsed = isPanel; // panel tap -> orb, orb tap -> panel
-                        // Keep the orb/panel roughly where the finger is.
+                        if (!isPanel && overlayCollapsed) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastOrbTapAt <= 380) {
+                                // v3.29: double-tap orb = voice extra command.
+                                lastOrbTapAt = 0;
+                                if (orbSingleTapRunnable != null)
+                                    main.removeCallbacks(orbSingleTapRunnable);
+                                if (overlayRecording) stopOrbCommand();
+                                else startOrbCommand();
+                            } else {
+                                lastOrbTapAt = now;
+                                if (orbSingleTapRunnable != null)
+                                    main.removeCallbacks(orbSingleTapRunnable);
+                                orbSingleTapRunnable = () -> {
+                                    if (!overlayCollapsed || overlayRecording) return;
+                                    overlayCollapsed = false;
+                                    clampOverlay(lp, screenW, screenH);
+                                    applyOverlayCollapsed(true);
+                                    log("▣ Overlay panel opened.");
+                                };
+                                main.postDelayed(orbSingleTapRunnable, 400);
+                            }
+                            return true;
+                        }
+                        overlayCollapsed = isPanel; // panel tap -> orb
                         clampOverlay(lp, screenW, screenH);
                         applyOverlayCollapsed(true);
-                        log(overlayCollapsed ? "🔵 Overlay collapsed to an orb — tap it to open."
-                                             : "▣ Overlay panel opened.");
+                        log("🔵 Overlay collapsed to an orb — double-tap for voice.");
                     } else if (dragged[0]) {
                         if (overlayCollapsed) {
                             // Edge snap for the orb.
@@ -2928,17 +3021,17 @@ public class AgentService extends Service implements VoiceController.Host {
      * inject as an extra/helper command into the running task. The agent
      * re-plans with it on the next step. Not a pause/stop keyword listener.
      */
-    /** v3.27 orb hold-to-talk start (after 2s hold on collapsed orb). */
-    private void startOrbHoldCommand() {
+    /** v3.29 orb double-tap voice command start. */
+    private void startOrbCommand() {
         if (overlayRecording) return;
-        log("🎙 Orb held — listening… release to send the extra command.");
-        updateOverlay("🎙 Listening… release to send");
+        log("🎙 Orb double-tapped — listening for the extra command…");
+        updateOverlay("🎙 Listening… speak the extra command");
         if (overlayOrb != null) overlayOrb.setVoiceState(1);
         recordOverlayCommand();
     }
 
-    /** v3.27 orb release: stop mic immediately, transcribe + inject. */
-    private void stopOrbHoldCommand() {
+    /** v3.29 manual stop (double-tap again): transcribe + inject. */
+    private void stopOrbCommand() {
         if (overlayRecorder != null && overlayRecorder.isRecording())
             overlayRecorder.stop();
         if (overlayOrb != null) overlayOrb.setVoiceState(2);
@@ -2950,6 +3043,7 @@ public class AgentService extends Service implements VoiceController.Host {
             return;
         }
         if (!micGranted()) {
+            if (overlayOrb != null) overlayOrb.setVoiceState(2);
             log("🎙 Microphone permission is needed — opening the app; please grant it.");
             Intent i = new Intent(this, MainActivity.class)
                 .putExtra("request_mic", true)
@@ -2961,7 +3055,7 @@ public class AgentService extends Service implements VoiceController.Host {
         WakeWordService.pauseForMic();
         overlayRecording = true;
         refreshOverlayMic();
-        updateOverlay("🎙 Listening… release the orb to send");
+        updateOverlay("🎙 Listening… speak, then pause to send");
         overlayRecorder = new AudioRecorder();
         boolean ok = overlayRecorder.start(this, new AudioRecorder.Listener() {
             @Override public void onLevel(float level, long elapsedMs) {
@@ -2979,7 +3073,10 @@ public class AgentService extends Service implements VoiceController.Host {
                         file.delete();
                     }
                     overlayRecording = false;
-                    main.post(AgentService.this::refreshOverlayMic);
+                    main.post(() -> {
+                        refreshOverlayMic();
+                        if (overlayOrb != null) overlayOrb.setVoiceState(2);
+                    });
                     if (text != null && !text.trim().isEmpty()) {
                         String cmd = text.trim();
                         extraCommands.offer(cmd);
@@ -2995,11 +3092,12 @@ public class AgentService extends Service implements VoiceController.Host {
             }
             @Override public void onError(String msg) {
                 overlayRecording = false;
+                if (overlayOrb != null) overlayOrb.setVoiceState(2);
                 refreshOverlayMic();
                 log("🎙 " + msg);
                 updateOverlay("🎙 " + msg);
             }
-        }, 0, 600000, 60000, 600000); // v3.27 hold-to-talk: release stops, no silence auto-stop
+        }, 1200, 1800, 60000, 8000); // v3.29 double-tap: speech-end silence auto-stop
         if (!ok) { overlayRecording = false; refreshOverlayMic(); }
     }
 

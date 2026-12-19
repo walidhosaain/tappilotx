@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.26 (versionCode 37) |
+| Version | 3.29 (versionCode 40) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
@@ -101,12 +101,14 @@ completion with visible evidence.
   screenshot for downloads, games, messages and anything else. It
   needs strong confidence and visible evidence before saying
   "Complete"; otherwise it keeps working or explains what is missing.
-- **Loop guard (v3.27)** — the same action on the same target runs at
-  most twice; copy/link actions verify the clipboard (or the "copied"
-  toast) right after tapping, and a third identical attempt is blocked
-  and replaced by a judge check + the next step. No more copy loops.
-- **Orb hold-to-talk (v3.27)** — while a task runs, hold the collapsed
-  orb for 2 seconds and speak; release to send. The spoken extra
+- **Loop guard (v3.27, audit-fixed v3.28)** — copy/link taps run at
+  most twice in a task and verify the clipboard actually changed (or
+  the "copied" toast) right after tapping; a third copy attempt is
+  blocked and replaced by a judge check + the next step. Other actions
+  are only loop-blocked when repeated on the same target on the same
+  screen, so scrolling and legitimate repeats still work. No copy loops.
+- **Orb double-tap voice (v3.29)** — while a task runs, double-tap the
+  collapsed orb and speak; pause to send. The spoken extra
   command has highest priority and is done before the main task
   resumes (say "copy hoye geche, porer step e jao" and it moves on).
 - **Autonomous recovery** — loop detection, failed-action feedback to
@@ -156,7 +158,7 @@ phone with Android Keystore. **No key is baked into the app.**
   with task history and memory.
 - **Voice input** — tap the mic and speak; speech is transcribed
   accurately to Banglish for review before sending. Wake word:
-  **"Hey CCC"**. Mid-task, hold the floating orb for 2 seconds to give
+  **"Hey CCC"**. Mid-task, double-tap the floating orb to give
   a priority extra command by voice.
 - **Deep Research** — a research mode that searches, cross-checks
   sources for credibility, and produces a report you can export.

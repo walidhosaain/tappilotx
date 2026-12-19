@@ -177,7 +177,7 @@ public class MainActivity extends Activity {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED)
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 45);
-            else toast("Microphone permission is granted — tap overlay Command again");
+            else toast("Microphone permission is granted — double-tap the orb to speak");
             return;
         }
         String act = intent.getAction();
