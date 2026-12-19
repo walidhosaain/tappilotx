@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.29 (versionCode 40) |
+| Version | 3.30 (versionCode 41) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
@@ -111,6 +111,13 @@ completion with visible evidence.
   collapsed orb and speak; pause to send. The spoken extra
   command has highest priority and is done before the main task
   resumes (say "copy hoye geche, porer step e jao" and it moves on).
+- **Verify-before-scroll Play Store install (v3.30)** — every screen is
+  checked first for the exact app anywhere visible; if it is there, its
+  own Install button is tapped immediately with no scrolling past it
+  (sponsored cards excluded, "GitHub mobile" matches "GitHub"). Only
+  when the app is not visible does it scroll, re-verifying each screen.
+  Extra commands interrupt mid-task at once, do the small help first,
+  then resume the existing plan.
 - **Autonomous recovery** — loop detection, failed-action feedback to
   the model, scroll-direction semantics, ad classification (a feed ad
   is scrolled past; only a real in-video pre-roll is skipped/waited

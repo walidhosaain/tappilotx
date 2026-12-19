@@ -115,6 +115,7 @@ public class AgentService extends Service implements VoiceController.Host {
     private volatile String pendingVoiceTask = null;
     private Button overlayMicBtn; // v3.27: removed from panel (kept null)
     private volatile String priorityExtra = ""; // v3.27 highest-priority extra command
+    private volatile boolean extraInterrupt = false; // v3.30 double-tap listening/transcribing
     private long lastOrbTapAt = 0; // v3.29 double-tap voice command
     private Runnable orbSingleTapRunnable;
     private Thread worker;
@@ -193,13 +194,11 @@ public class AgentService extends Service implements VoiceController.Host {
         + "text=search (YouTube, Chrome, Play Store, in-app search). For forms/messages use "
         + "text=go|done|send|next|enter as fits. key_event with text=enter is the same as "
         + "ime_action enter. Never look for a keyboard search button to click.\n"
-        + "- USER EXTRA COMMAND (HIGHEST PRIORITY, v3.27): if the prompt contains a "
-        + "PRIORITY EXTRA COMMAND (spoken by the user mid-task, orb double-tap), do "
-        + "THAT first, before the main task. If it says something is already done "
-        + "(e.g. 'copy hoye geche, porer step e jao' = copy is done, go to the next "
-        + "step), believe it: do NOT repeat that action, move to the next step of "
-        + "the main task. Only after the extra command is satisfied, resume the "
-        + "main task.\n"
+        + "- USER EXTRA COMMAND (HIGHEST PRIORITY): a small info/task the user "
+        + "gives mid-task (orb double-tap) to help when you are stuck. Do JUST "
+        + "that first, do not replace/abandon the main task or plan; if it says "
+        + "a step is already done, skip repeating it. Then resume the existing "
+        + "plan from where you left off.\n"
         + "- COPY/LINK (v3.27): after tapping Copy/Copy link ONCE, verify before "
         + "any repeat: read action=clipboard or look for a 'copied' toast/menu "
         + "closing. If the clipboard holds the link/text, copying is DONE — never "
@@ -701,6 +700,7 @@ public class AgentService extends Service implements VoiceController.Host {
         int scrollDownStreak = 0; // v3.7: across changing screens too
         Set<Integer> feedAdHashes = new HashSet<>();
         Set<Integer> psAutoHashes = new HashSet<>();
+        String psInstallKey = ""; int psInstallAttempts = 0; // v3.30
         int stepLimit = prefs.stepLimit(); // 0 = unlimited
         progressTotal = stepLimit;
         log("▶ Task: " + task + (stepLimit > 0 ? " (step limit " + stepLimit + ")" : " (unlimited steps)"));
@@ -748,7 +748,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // deterministic fast paths / judge below — skip them
                 // this step so the extra command is drained into the
                 // prompt and done FIRST, then the main task resumes.
-                boolean extraPending = !extraCommands.isEmpty();
+                boolean extraPending = extraInterrupt || !extraCommands.isEmpty();
                 String screen = access.snapshot();
                 String fg = access.foregroundPackage();
 
@@ -808,20 +808,31 @@ public class AgentService extends Service implements VoiceController.Host {
                     if (!"preroll".equals(adState)) youtubeAdWaits = 0;
                 } else youtubeAdWaits = 0;
 
-                // v3.6 Play Store deterministic fast path (no LLM call):
-                // exact requested app already visible (often FIRST, no
-                // sponsored label) -> open it / tap Install DIRECTLY.
-                // Never scroll past a visible exact match.
-                if (isPlayStore(fg) && isInstallTask(task) && !extraPending
-                        && !psAutoHashes.contains(screen.hashCode())) {
+                // v3.30 Walid rule, every step/screen BEFORE any LLM or
+                // scroll: verify exact app ANYWHERE visible. Found ->
+                // Install/open directly, never scroll past it. Not found
+                // -> LLM may scroll down/up/right/left as needed; next
+                // screen is re-verified here before another scroll.
+                if (isPlayStore(fg) && isInstallTask(task) && !extraPending) {
                     List<String> psWords = requestedNameWords(task);
                     PhoneAccessService.Element exact = psWords.isEmpty() ? null
                         : playStoreExactTitle(access, psWords);
                     if (exact != null) {
                         PhoneAccessService.Element install =
                             playStoreInstallNear(access, exact);
-                        psAutoHashes.add(screen.hashCode());
                         if (install != null) {
+                            String key = exact.label() + "@" + install.bounds.centerX()
+                                + "," + install.bounds.centerY();
+                            if (!key.equals(psInstallKey)) {
+                                psInstallKey = key; psInstallAttempts = 0;
+                            }
+                            if (psInstallAttempts >= 3) {
+                                history.add("Step " + step + ": Play Store exact app + Install "
+                                    + "still visible after 3 verified taps — do NOT scroll past it; "
+                                    + "use vision/judge on this same card.");
+                                sleep(600); continue;
+                            }
+                            psInstallAttempts++;
                             log("🎯 Play Store: exact app \"" + clip(exact.label())
                                 + "\" + Install button visible — clicking Install directly with the "
                                 + "pointer, without scrolling.");
@@ -834,10 +845,11 @@ public class AgentService extends Service implements VoiceController.Host {
                             String m;
                             try { m = access.clickIndexDetailed(install.index, true); }
                             finally { setOverlayVisible(true); }
-                            sleep(1800);
+                            boolean installing = waitPlayStoreExactInstalling(access, exact, 6000);
                             String afterPs = access.snapshot();
-                            boolean installing = playStoreInstalling(afterPs);
-                            if (!installing && !"failed".equals(m)) {
+                            if (!installing && !"failed".equals(m)
+                                    && psInstallAttempts < 3) {
+                                psInstallAttempts++;
                                 // Short exact-centre tap retry, verify again.
                                 PhoneAccessService.Element again =
                                     playStoreInstallNear(access, exact);
@@ -851,9 +863,8 @@ public class AgentService extends Service implements VoiceController.Host {
                                         access.tap(again.bounds.centerX(),
                                             again.bounds.centerY(), 50);
                                     } finally { setOverlayVisible(true); }
-                                    sleep(1800);
+                                    installing = waitPlayStoreExactInstalling(access, exact, 6000);
                                     afterPs = access.snapshot();
-                                    installing = playStoreInstalling(afterPs);
                                 }
                             }
                             history.add("Step " + step + ": Play Store exact app \""
@@ -867,6 +878,10 @@ public class AgentService extends Service implements VoiceController.Host {
                             sleep(600);
                             continue;
                         }
+                        if (psAutoHashes.contains(screen.hashCode())) {
+                            // Already opened this exact screen once; let LLM/judge handle it.
+                        } else {
+                        psAutoHashes.add(screen.hashCode());
                         log("🎯 Play Store: exact app \"" + clip(exact.label())
                             + "\" visible — opening it directly without scrolling.");
                         updateOverlay("🎯 Opening the exact app…");
@@ -883,6 +898,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             + "on the app page and tap Install; do not scroll_down.");
                         sleep(900);
                         continue;
+                        }
                     }
                 }
 
@@ -1010,9 +1026,9 @@ public class AgentService extends Service implements VoiceController.Host {
                     log("🎙 Extra command (priority): " + extraCmd);
                 }
                 if (!priorityExtra.isEmpty())
-                    user.append("PRIORITY EXTRA COMMAND (do this FIRST, before the "
-                        + "main task; if it says a step is already done, skip that "
-                        + "step and move to the next one): ")
+                    user.append("PRIORITY EXTRA COMMAND (small help while stuck: "
+                        + "do JUST this first, then resume the existing plan; "
+                        + "do not replace the main task): ")
                         .append(priorityExtra).append("\n\n");
                 user.append("TASK: ").append(task).append("\n\n");
                 if (!planText.isEmpty())
@@ -1162,18 +1178,30 @@ public class AgentService extends Service implements VoiceController.Host {
                 // away is always wrong; tap Install instead.
                 if (isPlayStore(fg) && isInstallTask(task)
                         && (action.equals("scroll_down") || action.equals("scroll_up")
-                            || action.equals("scroll"))) {
+                            || action.equals("scroll") || action.equals("wait")
+                            || action.equals("swipe")
+                            || ((action.equals("click") || action.equals("tap"))
+                                && index >= 0))) {
                     List<String> psW = requestedNameWords(task);
                     PhoneAccessService.Element ex = psW.isEmpty() ? null
                         : playStoreExactTitle(access, psW);
                     PhoneAccessService.Element inst = ex == null ? null
                         : playStoreInstallNear(access, ex);
-                    if (inst != null) {
-                        log("🎯 Play Store Install visible — scroll block, Install click.");
-                        action = "click"; index = inst.index; text = "";
-                        el0 = inst; targetLabel0 = inst.label();
-                        history.add("Step " + step + ": CONVERTED scroll -> Install click "
-                            + "(exact app + Install button already visible; do not scroll).");
+                    boolean convertPs = action.equals("scroll_down")
+                        || action.equals("scroll_up") || action.equals("scroll")
+                        || action.equals("wait") || action.equals("swipe")
+                        || (ex != null && index == ex.index);
+                    if (ex != null && convertPs) {
+                        PhoneAccessService.Element target = inst != null ? inst : ex;
+                        log("🎯 Play Store exact app visible anywhere — "
+                            + action + " blocked, clicking "
+                            + (inst != null ? "Install" : "exact app") + " instead.");
+                        action = "click"; index = target.index; text = "";
+                        el0 = target; targetLabel0 = target.label();
+                        history.add("Step " + step + ": CONVERTED scroll/wait -> "
+                            + (inst != null ? "Install" : "exact app")
+                            + " click (exact app already visible; scroll only "
+                            + "when exact app is NOT found, re-verify each screen).");
                     }
                 }
 
@@ -1211,7 +1239,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // 2x in the recent window, then judge/next step. A
                 // changed screen (progress) or a different place is a
                 // legitimate repeat, not a loop.
-                if (!extraCommands.isEmpty()) {
+                if (extraInterrupt || !extraCommands.isEmpty()) {
                     // v3.28: extra command arrived while the LLM was
                     // thinking — do NOT execute this in-flight proposal
                     // (e.g. one more Copy tap). Next step drains it at
@@ -1620,7 +1648,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // v3.28 last-moment priority check: an extra command
                 // that arrived during confirm/cursor-glide still wins
                 // over executing this proposal.
-                if (!extraCommands.isEmpty()) {
+                if (extraInterrupt || !extraCommands.isEmpty()) {
                     log("🎙 Extra command received — not executing this step, doing that first.");
                     history.add("Step " + step + ": proposed " + action
                         + " NOT executed — a PRIORITY EXTRA COMMAND arrived "
@@ -2045,8 +2073,10 @@ public class AgentService extends Service implements VoiceController.Host {
                 || l.matches("^\\d{1,3}%.*");
             if (!state) continue;
             long dy = Math.abs((long) e.bounds.centerY() - exact.bounds.centerY());
-            if (dy <= access.screenHeight() * 0.30 && !sponsoredNear(access, e))
-                return true;
+            boolean sameCard = dy <= Math.max(140, access.screenHeight() * 0.14)
+                || (e.bounds.centerY() > exact.bounds.centerY()
+                    && dy <= access.screenHeight() * 0.30);
+            if (sameCard && !sponsoredNear(access, e)) return true;
         }
         return false;
     }
@@ -2969,9 +2999,9 @@ public class AgentService extends Service implements VoiceController.Host {
                 case MotionEvent.ACTION_CANCEL:
                     if (!dragged[0] && System.currentTimeMillis() - downAt[0] < 400
                             && e.getAction() == MotionEvent.ACTION_UP) {
-                        if (!isPanel && overlayCollapsed) {
+                        { // v3.30 double-tap panel OR orb
                             long now = System.currentTimeMillis();
-                            if (now - lastOrbTapAt <= 380) {
+                            if (now - lastOrbTapAt <= 650) {
                                 // v3.29: double-tap orb = voice extra command.
                                 lastOrbTapAt = 0;
                                 if (orbSingleTapRunnable != null)
@@ -2983,20 +3013,16 @@ public class AgentService extends Service implements VoiceController.Host {
                                 if (orbSingleTapRunnable != null)
                                     main.removeCallbacks(orbSingleTapRunnable);
                                 orbSingleTapRunnable = () -> {
-                                    if (!overlayCollapsed || overlayRecording) return;
-                                    overlayCollapsed = false;
+                                    if (overlayRecording) return;
+                                    overlayCollapsed = isPanel ? true : false;
                                     clampOverlay(lp, screenW, screenH);
                                     applyOverlayCollapsed(true);
-                                    log("▣ Overlay panel opened.");
+                                    log(isPanel ? "🔵 Overlay collapsed to an orb — double-tap for voice." : "▣ Overlay panel opened.");
                                 };
-                                main.postDelayed(orbSingleTapRunnable, 400);
+                                main.postDelayed(orbSingleTapRunnable, 680);
                             }
                             return true;
                         }
-                        overlayCollapsed = isPanel; // panel tap -> orb
-                        clampOverlay(lp, screenW, screenH);
-                        applyOverlayCollapsed(true);
-                        log("🔵 Overlay collapsed to an orb — double-tap for voice.");
                     } else if (dragged[0]) {
                         if (overlayCollapsed) {
                             // Edge snap for the orb.
@@ -3024,7 +3050,8 @@ public class AgentService extends Service implements VoiceController.Host {
     /** v3.29 orb double-tap voice command start. */
     private void startOrbCommand() {
         if (overlayRecording) return;
-        log("🎙 Orb double-tapped — listening for the extra command…");
+        extraInterrupt = true; paused = true; // interrupt immediately
+        log("🎙 Orb double-tapped — task paused, listening for extra command…");
         updateOverlay("🎙 Listening… speak the extra command");
         if (overlayOrb != null) overlayOrb.setVoiceState(1);
         recordOverlayCommand();
@@ -3043,6 +3070,7 @@ public class AgentService extends Service implements VoiceController.Host {
             return;
         }
         if (!micGranted()) {
+            extraInterrupt = false; paused = false;
             if (overlayOrb != null) overlayOrb.setVoiceState(2);
             log("🎙 Microphone permission is needed — opening the app; please grant it.");
             Intent i = new Intent(this, MainActivity.class)
@@ -3073,6 +3101,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         file.delete();
                     }
                     overlayRecording = false;
+                    extraInterrupt = false;
                     main.post(() -> {
                         refreshOverlayMic();
                         if (overlayOrb != null) overlayOrb.setVoiceState(2);
@@ -3085,6 +3114,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         updateOverlay("🎙 Extra command: " + clip(cmd));
                         if (paused) { paused = false; log("▶️ Resumed after the extra command."); }
                     } else {
+                        paused = false;
                         log("🎙 The command was not understood" + (error != null ? ": " + error : "."));
                         updateOverlay("🎙 The command was not understood — try again");
                     }
@@ -3098,7 +3128,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 updateOverlay("🎙 " + msg);
             }
         }, 1200, 1800, 60000, 8000); // v3.29 double-tap: speech-end silence auto-stop
-        if (!ok) { overlayRecording = false; refreshOverlayMic(); }
+        if (!ok) { overlayRecording = false; extraInterrupt = false; paused = false; refreshOverlayMic(); }
     }
 
     private void refreshOverlaySteps() {
@@ -3815,12 +3845,55 @@ public class AgentService extends Service implements VoiceController.Host {
             if (o.index == e.index) continue;
             String l = o.label().trim().toLowerCase(Locale.US);
             if (!(l.contains("sponsored") || l.equals("ad")
-                    || l.startsWith("ad •") || l.startsWith("ad ·")))
+                    || l.startsWith("ad \u2022") || l.startsWith("ad \u00b7")))
                 continue;
-            int dy = o.bounds.centerY() - e.bounds.centerY();
-            if (dy >= -h * 0.04 && dy <= h * 0.10) return true;
+            int dy = e.bounds.centerY() - o.bounds.centerY();
+            // v3.30: "Sponsored" is a card header well above title/Install
+            // (~5-7% of screen in Walid's screenshot); old -4% missed it.
+            // It owns the NEXT card only: another Install/title between
+            // it and this element means this is the following clean card
+            // (GitHub below sponsored Affro).
+            if (dy < -h * 0.03 || dy > h * 0.20) continue;
+            boolean intervening = false;
+            for (PhoneAccessService.Element m : access.elements()) {
+                if (m.index == o.index || m.index == e.index) continue;
+                int my = m.bounds.centerY();
+                if (my <= o.bounds.centerY() || my >= e.bounds.centerY()) continue;
+                String ml = m.label().trim().toLowerCase(Locale.US);
+                if (ml.equals("install") || ml.equals("open")
+                        || isPlayStoreTitleLike(ml)) { intervening = true; break; }
+            }
+            if (!intervening) return true;
         }
         return false;
+    }
+
+    private boolean isPlayStoreTitleLike(String low) {
+        if (low == null || low.length() < 2 || low.length() > 60) return false;
+        if (low.contains("sponsored") || low.equals("install") || low.equals("open")
+                || low.equals("uninstall") || low.contains("in-app purchases")
+                || low.contains("downloads") || low.contains("reviews")
+                || low.matches("^[0-9.]+\\s*\\u2605.*") || low.matches("^\\d+[kmb+].*")
+                || low.equals("everyone") || low.equals("teen")
+                || low.startsWith("ask play") || low.startsWith("what do users")
+                || low.startsWith("are there")) return false;
+        return low.matches(".*[a-z].*");
+    }
+
+    /** v3.30: "GitHub mobile" task -> official title is just "GitHub".
+     *  Optional descriptors need not appear; distinctive/variant must. */
+    private boolean titleMatchesRequested(String title, List<String> words) {
+        if (title == null || words.isEmpty()) return false;
+        String t = " " + title.toLowerCase(Locale.US)
+            .replaceAll("[^a-z0-9]+", " ") + " ";
+        int required = 0;
+        for (String w : words) {
+            if (w.equals("mobile") || w.equals("android") || w.equals("official"))
+                continue;
+            required++;
+            if (!t.contains(" " + w + " ")) return false;
+        }
+        return required > 0;
     }
 
     private PhoneAccessService.Element playStoreExactTitle(
@@ -3830,25 +3903,33 @@ public class AgentService extends Service implements VoiceController.Host {
         int bestScore = -1;
         for (PhoneAccessService.Element e : access.elements()) {
             if (e.editable) continue;
+            if (e.bounds.centerX() < 0 || e.bounds.centerY() < 0
+                    || e.bounds.centerX() > access.screenWidth()
+                    || e.bounds.centerY() > access.screenHeight()) continue;
             String label = e.label();
             String low = label.toLowerCase(Locale.US);
             if (low.contains("sponsored") || low.startsWith("ad •")
                     || low.startsWith("ad ·") || low.equals("install")
                     || low.equals("open") || low.equals("uninstall"))
                 continue;
-            if (!titleMatchesWords(label, words)) continue;
+            if (!titleMatchesRequested(label, words)) continue;
             String norm = low.replaceAll("[^a-z0-9]+", " ").trim();
             // A variant/clone title is not the requested app, and a
             // sponsored row is never auto-opened/installed: both fall
             // back to the LLM path with the guard, never the fast path.
             if (hasUnrequestedVariant(norm, words)) continue;
             if (sponsoredNear(access, e)) continue;
-            int extraTokens = norm.split(" ").length - words.size();
+            int requiredWords = 0;
+            for (String w : words)
+                if (!w.equals("mobile") && !w.equals("android")
+                        && !w.equals("official")) requiredWords++;
+            int extraTokens = norm.split(" ").length - requiredWords;
             if (extraTokens > 3) continue; // description text, not a title
             // Fewest extra words wins ("Garena Free Fire" beats a longer
             // lookalike); no startsWith bonus for variant-style titles.
             int score = 100 - extraTokens * 12;
             if (e.bounds.top < access.screenHeight() / 2) score += 5;
+            score += Math.min(10, e.bounds.height() / 12);
             if (score > bestScore) { bestScore = score; best = e; }
         }
         return best;
@@ -3860,19 +3941,56 @@ public class AgentService extends Service implements VoiceController.Host {
     private PhoneAccessService.Element playStoreInstallNear(
             PhoneAccessService access, PhoneAccessService.Element exact) {
         PhoneAccessService.Element best = null;
-        long bestDist = Long.MAX_VALUE;
+        long bestScore = Long.MAX_VALUE;
+        int h = access.screenHeight();
         for (PhoneAccessService.Element e : access.elements()) {
             String low = e.label().trim().toLowerCase(Locale.US);
-            if (!(low.equals("install") || low.equals("ইনস্টল"))) continue;
+            if (!(low.equals("install") || low.equals("\u0987\u09a8\u09b8\u09cd\u099f\u09b2"))) continue;
+            if (!e.enabled || sponsoredNear(access, e)) continue;
+            if (e.bounds.centerX() < 0 || e.bounds.centerY() < 0
+                    || e.bounds.centerX() > access.screenWidth()
+                    || e.bounds.centerY() > access.screenHeight()) continue;
             long dy = Math.abs((long) e.bounds.centerY() - exact.bounds.centerY());
-            // App-page Install sits below the title; list Install beside
-            // it. 45% of the screen (v3.6) could reach a sponsored row's
-            // Install button; 25% + sponsored-row exclusion cannot.
-            if (dy > access.screenHeight() * 0.25) continue;
-            if (sponsoredNear(access, e)) continue;
-            if (dy < bestDist) { bestDist = dy; best = e; }
+            boolean sameRow = e.bounds.top <= exact.bounds.bottom + h * 0.03
+                && e.bounds.bottom >= exact.bounds.top - h * 0.03;
+            boolean appPageBelow = e.bounds.centerY() > exact.bounds.centerY()
+                && dy <= h * 0.25;
+            if (!sameRow && !appPageBelow) continue;
+            if (!sameRow) {
+                boolean intervening = false;
+                for (PhoneAccessService.Element m : access.elements()) {
+                    int my = m.bounds.centerY();
+                    if (my <= exact.bounds.centerY() || my >= e.bounds.centerY()) continue;
+                    if (m.index != exact.index
+                            && isPlayStoreTitleLike(m.label().trim().toLowerCase(Locale.US))
+                            && !m.label().equalsIgnoreCase(exact.label())) {
+                        intervening = true; break;
+                    }
+                }
+                if (intervening) continue;
+            }
+            long score = dy - (sameRow ? h : 0);
+            if (score < bestScore) { bestScore = score; best = e; }
         }
         return best;
+    }
+
+    /** v3.30: poll Installing/Pending/%/Open on exact card only. */
+    private boolean waitPlayStoreExactInstalling(PhoneAccessService access,
+            PhoneAccessService.Element exact, long timeoutMs) {
+        long end = System.currentTimeMillis() + timeoutMs;
+        List<String> words = new ArrayList<>();
+        for (String w : exact.label().toLowerCase(Locale.US).split("[^a-z0-9]+"))
+            if (w.length() >= 2) words.add(w);
+        while (System.currentTimeMillis() < end) {
+            if (extraInterrupt || !extraCommands.isEmpty()) return false;
+            sleep(700);
+            access.snapshot();
+            PhoneAccessService.Element fresh = words.isEmpty() ? exact
+                : playStoreExactTitle(access, words);
+            if (fresh != null && playStoreExactInstalling(access, fresh)) return true;
+        }
+        return false;
     }
 
     private boolean playStoreInstalling(String screen) {
@@ -3984,8 +4102,10 @@ public class AgentService extends Service implements VoiceController.Host {
                     + "] ALREADY VISIBLE (not sponsored) — do NOT scroll_down. "
                     + "Open it now, then verify the title and Install.";
             else
-                state = "The exact requested title is not visible yet — read the result names, "
-                    + "scroll_down to look for it, and skip sponsored items.";
+                state = "Exact app NOT found anywhere on this visible screen — "
+                    + "only now scroll (down/up/right/left as needed), then "
+                    + "re-verify the whole next screen before scrolling again; "
+                    + "skip sponsored items.";
             return "PLAY STORE STATE: requested app name words = "
                 + (words.isEmpty() ? "(not clear from the task — look for the name the user said)"
                                    : String.join(" ", words))
