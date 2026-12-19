@@ -393,6 +393,7 @@ public class AgentService extends Service implements VoiceController.Host {
         hardStopped = false;
         taskGeneration++;
         paused = false;
+        extraInterrupt = false; // v3.31: never inherit a leaked voice interrupt
         finishedStatus = null;
         overlaySteps.clear();
         running = true;
@@ -574,6 +575,7 @@ public class AgentService extends Service implements VoiceController.Host {
         hardStopped = true;
         stopRequested = true;
         paused = false;
+        extraInterrupt = false; // v3.31: stop-all clears a pending voice interrupt
         pendingVoiceTask = null;
         extraCommands.clear();
         currentQueueId = -1;
@@ -701,6 +703,7 @@ public class AgentService extends Service implements VoiceController.Host {
         Set<Integer> feedAdHashes = new HashSet<>();
         Set<Integer> psAutoHashes = new HashSet<>();
         String psInstallKey = ""; int psInstallAttempts = 0; // v3.30
+        String psInstallExhaustedKey = ""; // v3.31: card whose fast path gave up
         int stepLimit = prefs.stepLimit(); // 0 = unlimited
         progressTotal = stepLimit;
         log("▶ Task: " + task + (stepLimit > 0 ? " (step limit " + stepLimit + ")" : " (unlimited steps)"));
@@ -827,11 +830,20 @@ public class AgentService extends Service implements VoiceController.Host {
                                 psInstallKey = key; psInstallAttempts = 0;
                             }
                             if (psInstallAttempts >= 3) {
-                                history.add("Step " + step + ": Play Store exact app + Install "
-                                    + "still visible after 3 verified taps — do NOT scroll past it; "
-                                    + "use vision/judge on this same card.");
-                                sleep(600); continue;
-                            }
+                                // v3.31: do NOT loop here forever — fall
+                                // through to deterministicComplete / judge /
+                                // LLM on this same card. Keyed like
+                                // psInstallKey, so a new task/app/card gets
+                                // a fresh fast path.
+                                if (!key.equals(psInstallExhaustedKey)) {
+                                    psInstallExhaustedKey = key;
+                                    log("🎯 Play Store: Install still visible after 3 verified taps "
+                                        + "— handing this card to vision/judge instead of looping.");
+                                    history.add("Step " + step + ": Play Store exact app + Install "
+                                        + "still visible after 3 verified taps — do NOT scroll past it; "
+                                        + "use vision/judge on this same card.");
+                                }
+                            } else {
                             psInstallAttempts++;
                             log("🎯 Play Store: exact app \"" + clip(exact.label())
                                 + "\" + Install button visible — clicking Install directly with the "
@@ -841,6 +853,16 @@ public class AgentService extends Service implements VoiceController.Host {
                             moveCursorTo(install.bounds.centerX(),
                                 install.bounds.centerY(), "Install", true);
                             cursorClickRipple(install.bounds);
+                            if (extraInterrupt || !extraCommands.isEmpty()) {
+                                // v3.31: extra command arrived during the
+                                // cursor glide — do not tap Install; the
+                                // extra command is done first next step.
+                                psInstallAttempts--; // tap never happened
+                                history.add("Step " + step + ": Play Store Install tap "
+                                    + "NOT executed — a PRIORITY EXTRA COMMAND arrived; "
+                                    + "do that first, then resume.");
+                                sleep(300); continue;
+                            }
                             setOverlayVisible(false);
                             String m;
                             try { m = access.clickIndexDetailed(install.index, true); }
@@ -848,7 +870,8 @@ public class AgentService extends Service implements VoiceController.Host {
                             boolean installing = waitPlayStoreExactInstalling(access, exact, 6000);
                             String afterPs = access.snapshot();
                             if (!installing && !"failed".equals(m)
-                                    && psInstallAttempts < 3) {
+                                    && psInstallAttempts < 3
+                                    && !extraInterrupt && extraCommands.isEmpty()) {
                                 psInstallAttempts++;
                                 // Short exact-centre tap retry, verify again.
                                 PhoneAccessService.Element again =
@@ -877,8 +900,8 @@ public class AgentService extends Service implements VoiceController.Host {
                                         + "verify; if the Install button is there, short-tap its exact centre, do not scroll."));
                             sleep(600);
                             continue;
-                        }
-                        if (psAutoHashes.contains(screen.hashCode())) {
+                            }
+                        } else if (psAutoHashes.contains(screen.hashCode())) {
                             // Already opened this exact screen once; let LLM/judge handle it.
                         } else {
                         psAutoHashes.add(screen.hashCode());
@@ -1178,6 +1201,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 // away is always wrong; tap Install instead.
                 if (isPlayStore(fg) && isInstallTask(task)
                         && (action.equals("scroll_down") || action.equals("scroll_up")
+                            || action.equals("scroll_left") || action.equals("scroll_right")
                             || action.equals("scroll") || action.equals("wait")
                             || action.equals("swipe")
                             || ((action.equals("click") || action.equals("tap"))
@@ -1188,7 +1212,9 @@ public class AgentService extends Service implements VoiceController.Host {
                     PhoneAccessService.Element inst = ex == null ? null
                         : playStoreInstallNear(access, ex);
                     boolean convertPs = action.equals("scroll_down")
-                        || action.equals("scroll_up") || action.equals("scroll")
+                        || action.equals("scroll_up")
+                        || action.equals("scroll_left") || action.equals("scroll_right")
+                        || action.equals("scroll")
                         || action.equals("wait") || action.equals("swipe")
                         || (ex != null && index == ex.index);
                     if (ex != null && convertPs) {
@@ -3122,6 +3148,9 @@ public class AgentService extends Service implements VoiceController.Host {
             }
             @Override public void onError(String msg) {
                 overlayRecording = false;
+                // v3.31: a failed voice capture must not hang the task —
+                // clear the interrupt and resume the main task normally.
+                extraInterrupt = false; paused = false;
                 if (overlayOrb != null) overlayOrb.setVoiceState(2);
                 refreshOverlayMic();
                 log("🎙 " + msg);
@@ -3184,6 +3213,9 @@ public class AgentService extends Service implements VoiceController.Host {
     private void removeOverlay() {
         if (overlayRecorder != null) { overlayRecorder.cancel(); overlayRecorder = null; }
         overlayRecording = false;
+        // v3.31: cancel() fires no callback, so clear the voice interrupt
+        // here or the task hangs in waitWhilePaused forever.
+        extraInterrupt = false; paused = false;
         try { if (wm != null && overlayView != null) wm.removeView(overlayView); } catch (Exception ignored) {}
         overlayView = null; overlayText = null; overlayStepBox = null;
         overlayProgressFill = null; overlayPauseBtn = null; overlayMicBtn = null;
@@ -3827,7 +3859,11 @@ public class AgentService extends Service implements VoiceController.Host {
         Set<String> variants = new HashSet<>(java.util.Arrays.asList(
             "lite", "flash", "max", "pro", "plus", "mini", "hd", "mod",
             "unlimited", "offline", "clone", "beta", "test", "advance",
-            "advanced", "ob", "hack", "cheat", "generator"));
+            "advanced", "ob", "hack", "cheat", "generator",
+            // v3.31: different-app suffixes that used to slip through
+            "business", "copilot", "state", "new", "x", "go", "kids",
+            "premium", "vip", "royal", "alpha", "fake", "simulator",
+            "sim", "guide", "tips", "wallpaper", "wallpapers", "diamond"));
         for (String tok : norm.split(" "))
             if (variants.contains(tok) && !words.contains(tok)) return true;
         return false;
@@ -3881,19 +3917,53 @@ public class AgentService extends Service implements VoiceController.Host {
     }
 
     /** v3.30: "GitHub mobile" task -> official title is just "GitHub".
-     *  Optional descriptors need not appear; distinctive/variant must. */
+     *  Optional descriptors need not appear; distinctive/variant must.
+     *  v3.31: strict — after dropping optional descriptors from BOTH
+     *  sides the token sets must be EQUAL, so "WhatsApp" no longer
+     *  matches "WhatsApp Business", "PUBG Mobile" no longer matches
+     *  "PUBG NEW STATE", and "GitHub mobile" no longer matches
+     *  "GitHub Copilot". The only extra tokens allowed are a known
+     *  publisher prefix ("Garena Free Fire" for "Free Fire",
+     *  "Microsoft Teams" for "Teams") and the official
+     *  "WhatsApp Messenger" title for "WhatsApp". A subtitle after a
+     *  colon ("Spotify: Music and Podcasts") is not part of the name. */
     private boolean titleMatchesRequested(String title, List<String> words) {
         if (title == null || words.isEmpty()) return false;
-        String t = " " + title.toLowerCase(Locale.US)
-            .replaceAll("[^a-z0-9]+", " ") + " ";
-        int required = 0;
+        String head = title.toLowerCase(Locale.US);
+        int colon = head.indexOf(':');
+        if (colon > 0) head = head.substring(0, colon);
+        List<String> titleTokens = new ArrayList<>();
+        for (String tok : head.split("[^a-z0-9]+")) {
+            if (tok.isEmpty() || tok.equals("mobile") || tok.equals("android")
+                    || tok.equals("official")) continue;
+            if (!titleTokens.contains(tok)) titleTokens.add(tok);
+        }
+        List<String> req = new ArrayList<>();
         for (String w : words) {
             if (w.equals("mobile") || w.equals("android") || w.equals("official"))
                 continue;
-            required++;
-            if (!t.contains(" " + w + " ")) return false;
+            if (!req.contains(w)) req.add(w);
         }
-        return required > 0;
+        if (req.isEmpty() || titleTokens.isEmpty()) return false;
+        // Exact token-set equality (order-free).
+        if (titleTokens.size() == req.size()
+                && new HashSet<>(titleTokens).equals(new HashSet<>(req)))
+            return true;
+        if (titleTokens.size() > req.size()) {
+            // Known publisher prefix + exact requested name after it.
+            Set<String> publishers = new HashSet<>(java.util.Arrays.asList(
+                "garena", "google", "microsoft", "meta", "samsung", "adobe"));
+            int extra = titleTokens.size() - req.size();
+            if (extra <= 2
+                    && publishers.containsAll(titleTokens.subList(0, extra))
+                    && titleTokens.subList(extra, titleTokens.size()).equals(req))
+                return true;
+            // Official title "WhatsApp Messenger" for a "WhatsApp" task.
+            if (req.equals(java.util.Collections.singletonList("whatsapp"))
+                    && titleTokens.equals(java.util.Arrays.asList("whatsapp", "messenger")))
+                return true;
+        }
+        return false;
     }
 
     private PhoneAccessService.Element playStoreExactTitle(
@@ -3913,7 +3983,9 @@ public class AgentService extends Service implements VoiceController.Host {
                     || low.equals("open") || low.equals("uninstall"))
                 continue;
             if (!titleMatchesRequested(label, words)) continue;
-            String norm = low.replaceAll("[^a-z0-9]+", " ").trim();
+            String norm = (low.indexOf(':') > 0
+                    ? low.substring(0, low.indexOf(':')) : low)
+                .replaceAll("[^a-z0-9]+", " ").trim(); // v3.31: no subtitle
             // A variant/clone title is not the requested app, and a
             // sponsored row is never auto-opened/installed: both fall
             // back to the LLM path with the guard, never the fast path.
@@ -3933,6 +4005,34 @@ public class AgentService extends Service implements VoiceController.Host {
             if (score > bestScore) { bestScore = score; best = e; }
         }
         return best;
+    }
+
+    /** v3.31: app-page developer/category lines ("GitHub, Inc.",
+     *  "Garena International", "Tools \u2022 Contains ads") — metadata
+     *  under the title, never another app's title. */
+    private boolean isPlayStoreDeveloperOrCategoryLine(String low) {
+        if (low == null) return false;
+        if (low.contains("\u2022") || low.contains("\u00b7")
+                || low.contains("contains ads")) return true;
+        if (low.matches(".*\\b(inc|llc|ltd|corp|corporation|gmbh|pte|company)\\.?$"))
+            return true;
+        if (low.endsWith(" technologies") || low.endsWith(" labs")
+                || low.endsWith(" studio") || low.endsWith(" studios")
+                || low.endsWith(" international")) return true;
+        Set<String> categories = new HashSet<>(java.util.Arrays.asList(
+            "tools", "developer tools", "productivity", "entertainment",
+            "social", "communication", "education", "finance", "shopping",
+            "photography", "music & audio", "video players & editors",
+            "personalization", "health & fitness", "travel & local",
+            "news & magazines", "books & reference", "business",
+            "lifestyle", "sports", "weather", "maps & navigation",
+            "food & drink", "dating", "events", "house & home",
+            "libraries & demo", "medical", "parenting", "beauty",
+            "comics", "art & design", "auto & vehicles", "action",
+            "adventure", "arcade", "board", "card", "casino", "casual",
+            "puzzle", "racing", "role playing", "simulation", "strategy",
+            "trivia", "word", "educational", "music", "games"));
+        return categories.contains(low);
     }
 
     /** Install button belonging to the exact title: nearest Install
@@ -3961,8 +4061,14 @@ public class AgentService extends Service implements VoiceController.Host {
                 for (PhoneAccessService.Element m : access.elements()) {
                     int my = m.bounds.centerY();
                     if (my <= exact.bounds.centerY() || my >= e.bounds.centerY()) continue;
+                    String ml = m.label().trim().toLowerCase(Locale.US);
+                    // v3.31: the app-page developer line ("GitHub, Inc.")
+                    // and category line sit between title and Install —
+                    // they are not another app's title, so they must not
+                    // reject this Install button.
                     if (m.index != exact.index
-                            && isPlayStoreTitleLike(m.label().trim().toLowerCase(Locale.US))
+                            && isPlayStoreTitleLike(ml)
+                            && !isPlayStoreDeveloperOrCategoryLine(ml)
                             && !m.label().equalsIgnoreCase(exact.label())) {
                         intervening = true; break;
                     }

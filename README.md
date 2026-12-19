@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.30 (versionCode 41) |
+| Version | 3.31 (versionCode 42) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
@@ -118,6 +118,10 @@ completion with visible evidence.
   when the app is not visible does it scroll, re-verifying each screen.
   Extra commands interrupt mid-task at once, do the small help first,
   then resume the existing plan.
+- **Audit fixes (v3.31)** — double-tap voice cancel/error no longer
+  hangs the task, a failed Install tap falls through to the judge/LLM
+  instead of looping, and exact-title matching rejects lookalikes
+  (WhatsApp Business, PUBG NEW STATE, GitHub Copilot).
 - **Autonomous recovery** — loop detection, failed-action feedback to
   the model, scroll-direction semantics, ad classification (a feed ad
   is scrolled past; only a real in-video pre-roll is skipped/waited
