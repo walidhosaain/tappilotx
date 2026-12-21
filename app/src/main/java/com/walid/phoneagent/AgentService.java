@@ -233,9 +233,15 @@ public class AgentService extends Service implements VoiceController.Host {
         + "expected result. After acting, compare the new screen with that expectation; "
         + "if it did not happen, do NOT repeat blindly — diagnose (wrong item? ad? "
         + "sponsored? still loading? need scroll?) and change strategy. You SEE a live "
-        + "screenshot every step with red numbered badges on elements; a small mouse cursor "
-        + "pointer glides to your exact target, a small press shows at the mouse tip on click — choose "
-        + "the badge [index] you can actually see on the target.\n"
+        + "HYBRID (v3.33): ACCESSIBILITY FIRST, MAXIMUM. Normally NO screenshot "
+        + "is attached — act from the accessibility element list by [index] "
+        + "(exact node click, fastest + most accurate; YouTube/Play Store/"
+        + "Settings buttons are all in that list). A screenshot is attached "
+        + "ONLY when accessibility cannot see the screen (sparse/canvas/game/"
+        + "image-only web UI) or after repeated failure; "
+        + "then choose the badge [index] you can actually see on the target. A small "
+        + "mouse cursor pointer glides to your exact target, a small press shows at "
+        + "the mouse tip on click.\n"
         + "- PLAY STORE INSTALL VERIFICATION (v3.4, CRITICAL): search results put "
         + "SPONSORED/ad apps at the TOP (e.g. searching Free Fire shows PUBG Mobile Lite / "
         + "PUBG Mobile Flash first). NEVER tap Install or open the first result blindly. "
@@ -703,6 +709,7 @@ public class AgentService extends Service implements VoiceController.Host {
         Set<Integer> feedAdHashes = new HashSet<>();
         Set<Integer> psAutoHashes = new HashSet<>();
         String psInstallKey = ""; int psInstallAttempts = 0; // v3.30
+        String ytSkipKey = ""; int ytSkipAttempts = 0; // v3.32 audit
         String psInstallExhaustedKey = ""; // v3.31: card whose fast path gave up
         int stepLimit = prefs.stepLimit(); // 0 = unlimited
         progressTotal = stepLimit;
@@ -770,8 +777,14 @@ public class AgentService extends Service implements VoiceController.Host {
                         moveCursorTo(skip.bounds.centerX(), skip.bounds.centerY(),
                             "Skip ad", true);
                         cursorClickRipple(skip.bounds);
+                        // v3.32 audit: node first, but if the same Skip
+                        // button survives 2 node clicks (accepted, no-op),
+                        // force a real gesture tap — never loop on Skip.
+                        String skipKey = skip.bounds.centerX() + "," + skip.bounds.centerY();
+                        if (!skipKey.equals(ytSkipKey)) { ytSkipKey = skipKey; ytSkipAttempts = 0; }
+                        ytSkipAttempts++;
                         setOverlayVisible(false);
-                        try { access.clickIndexDetailed(skip.index, true); }
+                        try { access.clickIndexDetailed(skip.index, ytSkipAttempts > 2); }
                         finally { setOverlayVisible(true); }
                         history.add("Step " + step + ": there was a YouTube PRE-ROLL ad — Skip ad "
                             + "was auto-clicked. Now verify the real video is playing; "
@@ -865,7 +878,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             }
                             setOverlayVisible(false);
                             String m;
-                            try { m = access.clickIndexDetailed(install.index, true); }
+                            try { m = access.clickIndexDetailed(install.index, false); } // v3.32 node first, verified below + tap retry
                             finally { setOverlayVisible(true); }
                             boolean installing = waitPlayStoreExactInstalling(access, exact, 6000);
                             String afterPs = access.snapshot();
@@ -913,7 +926,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             exact.label(), true);
                         cursorClickRipple(exact.bounds);
                         setOverlayVisible(false);
-                        try { access.clickIndexDetailed(exact.index, true); }
+                        try { access.clickIndexDetailed(exact.index, false); } // v3.32 node first
                         finally { setOverlayVisible(true); }
                         history.add("Step " + step + ": Play Store exact app \""
                             + clip(exact.label()) + "\" was first/visible (not sponsored) "
@@ -991,16 +1004,25 @@ public class AgentService extends Service implements VoiceController.Host {
                 // agent must SEE the live screen like a browser pointer,
                 // not blindly point from text). Password screens are
                 // never screenshotted. Vision failure falls back to text.
-                // v3.25 adaptive vision: screenshot only when the tree is
-                // sparse/canvas, after a failure/loop, on app change, or
-                // every 4th step. Rich trees act from exact element bounds
-                // (faster + more accurate than vision coordinates).
+                // v3.32 HYBRID: accessibility first. Screenshot vision
+                // ONLY as fallback — sparse/canvas tree (game, video
+                // player, image-only UI), after a failure, or in a loop
+                // escape. No more app-change / every-4th-step screenshots:
+                // rich trees act from exact element nodes (faster, less
+                // Gemini quota, more accurate than vision coordinates).
+                // Final completion still uses the screenshot judge.
                 int clickableCount = 0;
                 for (PhoneAccessService.Element pe : promptElements)
                     if (pe.clickable || pe.editable) clickableCount++;
-                boolean needVision = promptElements.size() < 12 || clickableCount < 4
-                    || consecutiveFails > 0 || escapeStage > 0
-                    || !fg.equals(lastVisionPkg) || step - lastVisionStep >= 4;
+                // v3.33 ACCESSIBILITY MAXIMUM: screenshot ONLY when the
+                // tree is truly sparse/canvas (game, image-only web UI:
+                // <6 elements or nothing clickable), after 2+ straight
+                // failures, or deep loop escape. One failure / a normal
+                // YouTube/Settings screen NEVER triggers a screenshot.
+                // Accessibility-only tasks never screenshot at all.
+                boolean sparseTree = promptElements.size() < 6 || clickableCount == 0;
+                boolean needVision = !accessibilityOnly(task)
+                    && (sparseTree || consecutiveFails >= 2 || escapeStage >= 2);
                 if (!passwordScreen && needVision) {
                     setOverlayVisible(false);
                     setCursorVisible(false);
@@ -1010,7 +1032,9 @@ public class AgentService extends Service implements VoiceController.Host {
                     if (shot != null) lastVisionPkg = fg;
                     if (shot != null) {
                         lastVisionStep = step;
-                        log("👁 Looking at the live screen (screenshot + numbered marks)…");
+                        log("👁 Vision fallback (" + (sparseTree
+                            ? "sparse/canvas tree, accessibility cannot see it"
+                            : "repeated failure/loop") + ") — screenshot + numbered marks…");
                     } else {
                         log("👁 Could not take a screenshot — trying with text elements.");
                     }
@@ -1124,6 +1148,15 @@ public class AgentService extends Service implements VoiceController.Host {
                             shot = null;
                             continue;
                         }
+                        // v3.33 timeout recovery: one retry on the fast
+                        // lite model instead of dying silently.
+                        if (attempt == 0 && e.getMessage() != null
+                                && e.getMessage().contains("⏱")) {
+                            log("⏱️ Step reply timed out — retrying once on the fast model…");
+                            llm.setPreferredModel("gemini-3.5-flash-lite");
+                            shot = null;
+                            continue;
+                        }
                         log("❌ " + e.getMessage());
                         return;
                     }
@@ -1163,6 +1196,24 @@ public class AgentService extends Service implements VoiceController.Host {
                     }
                 }
                 int index = a.optInt("index", -1);
+                // v3.33 accessibility-only enforcement: no coordinate taps.
+                if (accessibilityOnly(task) && action.equals("tap")) {
+                    int tx = (int) a.optDouble("x"), ty = (int) a.optDouble("y");
+                    int bestIdx = -1; long bestD = Long.MAX_VALUE;
+                    for (PhoneAccessService.Element pe : promptElements) {
+                        if (!(pe.clickable || pe.editable || pe.checkable)) continue;
+                        if (pe.bounds.contains(tx, ty)) { bestIdx = pe.index; break; }
+                        long dx = pe.bounds.centerX() - tx, dy = pe.bounds.centerY() - ty;
+                        long d = dx * dx + dy * dy;
+                        if (d < bestD) { bestD = d; bestIdx = pe.index; }
+                    }
+                    if (bestIdx >= 0) {
+                        log("♿ Accessibility-only: coordinate tap converted to element click [" + bestIdx + "].");
+                        action = "click"; index = bestIdx;
+                        try { a.put("action", "click"); a.put("index", bestIdx); }
+                        catch (Exception ignored) {}
+                    }
+                }
                 String text = a.optString("text", "");
                 String reason = a.optString("reason", "");
                 String message = a.optString("message", "");
@@ -1239,15 +1290,14 @@ public class AgentService extends Service implements VoiceController.Host {
                 if (action.equals("scroll_down") || action.equals("scroll")) {
                     if (scrollDownStreak >= 3) {
                         scrollDownStreak = 0;
-                        consecutiveFails = Math.max(consecutiveFails, 2);
-                        lastVisionStep = -10;
+                        consecutiveFails = Math.max(consecutiveFails, 1);
                         log("🔁 Scrolled 3 times in a row — stopping blind scrolling "
-                            + "and re-analysing the screen with screenshot vision.");
+                            + "and re-reading the accessibility elements.");
                         history.add("Step " + step + ": SCROLL STREAK — "
                             + "3 scroll_downs in a row and the target still "
                             + "has not been tapped. Stop blind scrolling; "
-                            + "use screenshot vision to see whether the target is visible "
-                            + "— tap it if visible, otherwise go "
+                            + "read the accessibility element list carefully "
+                            + "— tap the target by [index] if listed, otherwise go "
                             + "back/re-search/use another strategy.");
                         recordStep(stepLabel, "failed");
                         sleep(600);
@@ -1470,9 +1520,9 @@ public class AgentService extends Service implements VoiceController.Host {
                             AccessibilityService.GLOBAL_ACTION_BACK);
                         alt = "went BACK instead of repeating the scroll" + (ok ? "" : " (failed)");
                     } else {
-                        consecutiveFails = Math.max(consecutiveFails, 2);
-                        lastVisionStep = -10;
-                        alt = "screenshot VISION next step — coordinate-tap the exact centre; "
+                        consecutiveFails = Math.max(consecutiveFails, 1);
+                        alt = "pick a DIFFERENT element by [index] from the "
+                            + "accessibility list (parent row / same label elsewhere); "
                             + "do not click this element again";
                     }
                     history.add("Step " + step + ": BLOCKED repeat of FAILED " + action
@@ -1620,9 +1670,9 @@ public class AgentService extends Service implements VoiceController.Host {
                     log("🤔 Low confidence (" + conf + ") - guess-tap blocked, "
                         + "re-analysing with vision.");
                     history.add("Step " + step + ": LOW-CONFIDENCE tap BLOCKED "
-                        + "(confidence " + conf + "). Re-read the screen and confirm the exact "
-                        + "target before tapping; if you cannot, use ask_user.");
-                    consecutiveFails = Math.max(consecutiveFails, 2);
+                        + "(confidence " + conf + "). Re-read the accessibility elements and confirm the exact "
+                        + "target [index] before tapping; if you cannot, use ask_user.");
+                    consecutiveFails = Math.max(consecutiveFails, 1);
                     lastVisionStep = -10;
                     recordStep(stepLabel, "failed");
                     sleep(400);
@@ -1641,7 +1691,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         && index >= 0 && el0 != null) {
                     String freshScreen = access.snapshot();
                     int freshIdx = access.findMatchingIndex(targetLabel0,
-                        el0.bounds.centerX(), el0.bounds.centerY());
+                        el0.viewId, el0.bounds.centerX(), el0.bounds.centerY());
                     if (freshIdx < 0) {
                         log("🚫 The target vanished before the click — looking at the live screen again instead of clicking.");
                         history.add("Step " + step + ": PRE-CLICK BLOCKED — target \""
@@ -2170,6 +2220,25 @@ public class AgentService extends Service implements VoiceController.Host {
         return null;
     }
 
+    /** v3.33: user explicitly demanded accessibility-only (no
+     *  screenshots / no coordinates) — enforce it in code, not prompt. */
+    static boolean accessibilityOnly(String task) {
+        String t = task == null ? "" : task.toLowerCase(Locale.US);
+        return t.contains("exclusively using") && t.contains("accessibility")
+            || t.contains("do not use screenshots") || t.contains("don't use screenshots")
+            || t.contains("no screenshots") || t.contains("screenshot nio na")
+            || t.contains("screenshot niba na") || t.contains("shudhu accessibility")
+            || t.contains("only accessibility") || t.contains("accessibility diyei");
+    }
+    /** Tasks whose end state is genuinely visual (game/video) — a
+     *  screenshot judge is justified there, and only there / sparse. */
+    static boolean visualTask(String task) {
+        String t = task == null ? "" : task.toLowerCase(Locale.US);
+        return t.contains("game") || t.contains("firing") || t.contains("fire koro")
+            || t.contains("video") || t.contains("gaan") || t.contains("song")
+            || t.contains("youtube") || t.contains("play koro");
+    }
+
     /** v3.25 instant local plan (no LLM latency) for common tasks;
      *  returns null for complex tasks that deserve an LLM plan. */
     private String[] localPlan(String task) {
@@ -2196,6 +2265,34 @@ public class AgentService extends Service implements VoiceController.Host {
                 + "4. Verify the app-page title, tap Install\n"
                 + "5. Verify Installing/Open, then finish",
                 "Exact requested app page showing Installing/Open"};
+        // v3.33 deterministic settings/multi-step plan: use the task's
+        // own numbered steps — no LLM plan call, no hang, adapt live.
+        {
+            StringBuilder steps = new StringBuilder();
+            if (task != null) for (String line : task.split("\n")) {
+                String ln = line.trim();
+                if (ln.matches("^\\d+[.)]\\s+.+") && steps.length() < 900)
+                    steps.append(ln).append("\n");
+            }
+            if (steps.length() > 0)
+                return new String[]{steps.toString().trim()
+                    + "\nVerify each step from the accessibility elements"
+                    + " before the next; report which steps completed/failed.",
+                    "Every numbered step visibly applied on screen"
+                    + " (checked from accessibility elements, not assumed)"};
+            if (t.contains("settings") || t.contains("setting")
+                    || t.contains("dark mode") || t.contains("font size")
+                    || t.contains("display"))
+                return new String[]{
+                    "1. Open Settings (open_app Settings)\n"
+                    + "2. Read elements, tap the exact named row by [index]"
+                    + " (scroll only if not visible, re-read after scroll)\n"
+                    + "3. Toggle/adjust exactly as asked; verify checked/state"
+                    + " in the elements\n"
+                    + "4. Back to the needed screen, verify both changes,"
+                    + " report each step done/failed",
+                    "Requested setting state visible in accessibility elements"};
+        }
         if (task != null && task.length() <= 90 && !t.contains(" then ")
                 && !t.contains("tarpor") && !t.contains(" and then "))
             return new String[]{
@@ -2259,10 +2356,23 @@ public class AgentService extends Service implements VoiceController.Host {
             boolean password = false;
             for (PhoneAccessService.Element e : els) if (e.password) password = true;
             PhoneAccessService.Shot shot = null;
-            if (!password) {
+            // v3.33: judge from accessibility elements on rich trees
+            // (Settings/YouTube buttons are all in the tree). Screenshot
+            // judge ONLY sparse/canvas or genuinely visual tasks, and
+            // never for accessibility-only tasks.
+            int judgeClickable = 0;
+            for (PhoneAccessService.Element e : els)
+                if (e.clickable || e.editable) judgeClickable++;
+            boolean judgeSparse = els.size() < 6 || judgeClickable == 0;
+            if (!password && !accessibilityOnly(task)
+                    && (judgeSparse || visualTask(task))) {
                 setOverlayVisible(false); setCursorVisible(false);
                 shot = access.takeScreenshotJpeg(els);
                 setCursorVisible(true); setOverlayVisible(true);
+                if (shot != null) log("⚖️ Judge screenshot ("
+                    + (judgeSparse ? "sparse tree" : "visual task") + ").");
+            } else {
+                log("⚖️ Judge from accessibility elements (no screenshot).");
             }
             String prompt = "You are a strict completion JUDGE. You did NOT do the task; "
                 + "judge only visible evidence.\nTASK: " + task
@@ -2342,9 +2452,9 @@ public class AgentService extends Service implements VoiceController.Host {
         ExecutorService ex = Executors.newSingleThreadExecutor();
         try {
             Future<String> f = ex.submit(() -> llm.completeVision(SYSTEM_PROMPT, prompt, b64));
-            return f.get(90, TimeUnit.SECONDS);
+            return f.get(75, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            throw new Exception("⏱️ The vision reply is taking too long (90s).");
+            throw new Exception("⏱️ The vision reply is taking too long (75s).");
         } catch (java.util.concurrent.ExecutionException e) {
             Throwable c = e.getCause();
             if (c instanceof Exception) throw (Exception) c;
@@ -2354,14 +2464,14 @@ public class AgentService extends Service implements VoiceController.Host {
         }
     }
 
-    /** One LLM step may take at most 90s (incl. retries/fallback). */
+    /** One LLM step may take at most 60s (incl. retries/fallback). */
     private String completeWithTimeout(LlmClient llm, String prompt) throws Exception {
         ExecutorService ex = Executors.newSingleThreadExecutor();
         try {
             Future<String> f = ex.submit(() -> llm.complete(SYSTEM_PROMPT, prompt));
-            return f.get(90, TimeUnit.SECONDS);
+            return f.get(60, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            throw new Exception("⏱️ The AI reply is taking too long (90s) — check your connection and try again.");
+            throw new Exception("⏱️ The AI reply is taking too long (60s) — check your connection and try again.");
         } catch (java.util.concurrent.ExecutionException e) {
             Throwable c = e.getCause();
             if (c instanceof Exception) throw (Exception) c;
@@ -2408,7 +2518,7 @@ public class AgentService extends Service implements VoiceController.Host {
             switch (action) {
                 case "click": {
                     if (index >= 0) {
-                        String m = access.clickIndexDetailed(index, true); // v3.22 real gesture tap
+                        String m = access.clickIndexDetailed(index, false); // v3.32 hybrid: node ACTION_CLICK first; executeVerified gesture-taps if screen unchanged
                         return "failed".equals(m) ? "FAILED click [" + index + "]"
                             : "clicked [" + index + "] via " + m;
                     }
@@ -2427,7 +2537,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 }
                 case "long_click": {
                     if (index >= 0) {
-                        String m = access.longClickIndexDetailed(index, true);
+                        String m = access.longClickIndexDetailed(index, false); // v3.32 node first, gesture fallback in executeVerified
                         return "failed".equals(m) ? "FAILED long_click [" + index + "]"
                             : "long-clicked [" + index + "] via " + m;
                     }

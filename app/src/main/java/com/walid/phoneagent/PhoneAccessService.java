@@ -53,6 +53,10 @@ public class PhoneAccessService extends AccessibilityService {
             if (!text.isEmpty()) s.append('"').append(clip(text)).append("\" ");
             if (!desc.isEmpty() && !desc.equals(text)) s.append("desc=\"").append(clip(desc)).append("\" ");
             s.append(shortClass(cls));
+            if (!viewId.isEmpty()) {
+                int slash = viewId.lastIndexOf('/');
+                s.append(" id=").append(slash >= 0 ? viewId.substring(slash + 1) : viewId);
+            }
             List<String> flags = new ArrayList<>();
             if (clickable) flags.add("clickable");
             if (editable) flags.add("editable");
@@ -194,6 +198,21 @@ public class PhoneAccessService extends AccessibilityService {
      *  fresh snapshot (indices shift; label+bounds are the stable identity).
      *  Returns new index or -1. */
     public int findMatchingIndex(String label, int cx, int cy) {
+        return findMatchingIndex(label, "", cx, cy);
+    }
+    /** v3.32 stale guard: resource-id match wins over label match. */
+    public int findMatchingIndex(String label, String viewId, int cx, int cy) {
+        if (viewId != null && !viewId.isEmpty()) {
+            int bestId = -1; long bestIdDist = Long.MAX_VALUE;
+            for (Element e : elements()) {
+                if (!viewId.equals(e.viewId)) continue;
+                long dx = e.bounds.centerX() - cx, dy = e.bounds.centerY() - cy;
+                long d = dx * dx + dy * dy;
+                if (d < bestIdDist) { bestIdDist = d; bestId = e.index; }
+            }
+            int maxD = Math.max(screenWidth(), screenHeight()) / 3;
+            if (bestId >= 0 && bestIdDist <= (long) maxD * maxD) return bestId;
+        }
         if (label == null || label.isEmpty()) return -1;
         int best = -1; long bestDist = Long.MAX_VALUE;
         int maxD = Math.max(screenWidth(), screenHeight()) / 3;
@@ -438,7 +457,10 @@ public class PhoneAccessService extends AccessibilityService {
         String text = node.getText() == null ? "" : node.getText().toString().trim();
         String desc = node.getContentDescription() == null ? ""
             : node.getContentDescription().toString().trim();
-        boolean labelMatch = (!e.text.isEmpty() && e.text.equals(text))
+        String vid = node.getViewIdResourceName() == null ? ""
+            : node.getViewIdResourceName();
+        boolean labelMatch = (!e.viewId.isEmpty() && e.viewId.equals(vid))
+            || (!e.text.isEmpty() && e.text.equals(text))
             || (!e.desc.isEmpty() && e.desc.equals(desc));
         if (labelMatch && Math.abs(r.centerX() - e.bounds.centerX()) < 60
                 && Math.abs(r.centerY() - e.bounds.centerY()) < 60)

@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.31 (versionCode 42) |
+| Version | 3.33 (versionCode 44) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |

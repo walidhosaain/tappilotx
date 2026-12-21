@@ -57,8 +57,15 @@ public final class Agents {
      *  simple chat/task -> lite (saves quota). The user-saved model
      *  is not changed — only the order for this call. */
     public static String modelFor(String task, boolean deep) {
-        return "DEEP".equals(reasoningLevel(task, deep))
-            ? "gemini-3.8-flash" : "gemini-3.5-flash-lite";
+        // v3.33: length alone must NOT route a phone task to the heavy
+        // model — a long multi-step instruction (Settings steps etc.)
+        // hung in "Thinking" on gemini-3.8-flash. Heavy model only for
+        // deep/research work; phone operation stays on fast lite.
+        String t = low(task);
+        boolean research = deep || has(t, "research", "compare", "tulona",
+            "konta valo", "konta bhalo", "review", "analysis", "bujhao",
+            "keno ", "why ");
+        return research ? "gemini-3.8-flash" : "gemini-3.5-flash-lite";
     }
 
     // ---------- live timeline ----------

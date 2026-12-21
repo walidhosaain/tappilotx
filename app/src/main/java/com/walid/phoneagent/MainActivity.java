@@ -1090,24 +1090,49 @@ handleIntentExtras(intent);
         return w.equals("na") || w.equals("no") || w.equals("cancel")
             || w.equals("thak") || w.equals("বাদ") || w.equals("na thak");
     }
-    /** Whether it looks like a phone task — held as pending even if the LLM calls it chat. */
+    /** Numbered instruction lines ("1. ... 2. ...") in a pasted task. */
+    private static int numberedSteps(String text) {
+        int n = 0;
+        for (String line : text.split("\n"))
+            if (line.trim().matches("^\\d+[.)]\\s+.+")) n++;
+        return n;
+    }
+    /** Whether it looks like a phone task — held as pending even if the LLM calls it chat.
+     *  v3.33: English/Bangla multi-step instructions too (the Settings
+     *  dark-mode/font task previously matched nothing, fell into the
+     *  LLM chat call and hung in "Thinking" with no reply). */
     private static boolean looksLikePhoneTask(String text) {
         String w = " " + text.trim().toLowerCase(Locale.US) + " ";
-        if (w.contains("kivabe") || w.contains("keno ") || w.contains("ki hobe"))
+        boolean numbered = numberedSteps(text) >= 2;
+        if (!numbered && (w.contains("kivabe") || w.contains("keno ")
+                || w.contains("ki hobe") || w.contains("how do i")
+                || w.contains("how can i") || w.contains("what is ")
+                || w.contains("explain")))
             return false;
         String[] actions = {"kholo", "khule", "open koro", "open karo", "chalao",
             "play koro", "search koro", "search dao", "download", "install",
             "message pathao", "msg pathao", "call koro", "kotha bole", "kotha bolo",
             "alochona koro", "alochona korbe", "uttor dibe", "uttor dao",
             "screenshot nao", "alarm dao", "alarm set", "setting bodlao",
-            "likhe dao", "type koro", "pathiye dao", "dekho giye", "giye dekho"};
+            "likhe dao", "type koro", "pathiye dao", "dekho giye", "giye dekho",
+            "on koro", "off koro", "giye ", "dhuke ", "navigate", "enable",
+            "disable", "turn on", "turn off", "increase", "decrease",
+            "open the", "open settings", "go to", "set koro", "change koro",
+            "barao", "komao", "bariye", "komiye",
+            "\u099a\u09be\u09b2\u09c1", "\u09ac\u09a8\u09cd\u09a7",
+            "\u09ac\u09be\u09a1\u09bc\u09be\u0993", "\u0995\u09ae\u09be\u0993",
+            "\u0996\u09cb\u09b2\u09cb", "\u0997\u09bf\u09af\u09bc\u09c7"};
         String[] places = {"chatgpt", "youtube", "play store", "whatsapp",
             "facebook", "instagram", "chrome", "gmail", "messenger", "tiktok",
-            "app", "phone", "settings"};
+            "app", "phone", "settings", "setting", "display", "brightness",
+            "dark mode", "font", "accessibility",
+            "\u09b8\u09c7\u099f\u09bf\u0982\u09b8"};
         boolean act = false, place = false;
         for (String a : actions) if (w.contains(a)) { act = true; break; }
         for (String a : places) if (w.contains(a)) { place = true; break; }
-        return act && place;
+        if (act && place) return true;
+        // A pasted multi-step instruction is a task, not a chat question.
+        return numbered && (act || place);
     }
     private void restorePending(JSONObject thread) {
         if (thread == null) { pendingTask = null; pendingTasks = null; return; }
@@ -1248,6 +1273,33 @@ handleIntentExtras(intent);
             }
             return;
         }
+        // v3.33 deterministic task intake: a clear phone task (esp. a
+        // long multi-step one) is answered LOCALLY and instantly —
+        // plan from its own numbered steps, held pending for "start".
+        // It never enters the LLM chat call, so it can never hang in
+        // "Thinking" with no reply (Walid's Settings task bug).
+        if (!currentThread(true).optBoolean("deep", false)
+                && looksLikePhoneTask(text)) {
+            JSONObject th = currentThread(true);
+            appendUserMsg(th, text);
+            StringBuilder plan = new StringBuilder();
+            for (String line : text.split("\n")) {
+                String ln = line.trim();
+                if (ln.matches("^\\d+[.)]\\s+.+") && plan.length() < 900)
+                    plan.append(ln).append("\n");
+            }
+            appendChatReply(th, "Bujhlam, task ta ready kore rekhechi."
+                + (plan.length() > 0 ? "\n\n🗂 Plan:\n" + plan.toString().trim() : "")
+                + "\n\n▶ Shudhu 'start' likho, ami accessibility diye step by step"
+                + " kore verify kore janabo. Screenshot shudhu accessibility te"
+                + " kichu na dekhalei nibo.");
+            pendingTask = text; pendingTasks = null;
+            persistPending(th);
+            appendLog("🗂 Pending task (deterministic intake, starts on start): "
+                + text.substring(0, Math.min(120, text.length())));
+            renderChatMessages(); renderPendingTask();
+            return;
+        }
         if (chatBusy) { toast("A reply is on its way — wait a moment"); return; }
         JSONObject thread = currentThread(true);
         appendUserMsg(thread, text);
@@ -1319,13 +1371,25 @@ handleIntentExtras(intent);
                     + "payment/sign-in/password steps need his own approval/entry.\n\n"
                     + "TASK HISTORY (newest first):\n" + taskHistorySummary();
                 StringBuilder user = new StringBuilder();
-                int from = Math.max(0, fMsgs.length() - 30);
+                // v3.33: cap history (12 msgs, clipped) — pasted long
+                // tasks in history bloated every chat prompt and slowed
+                // / hung the reply.
+                int from = Math.max(0, fMsgs.length() - 12);
                 for (int i = from; i < fMsgs.length(); i++) {
                     JSONObject m = fMsgs.optJSONObject(i); if (m == null) continue;
+                    String mt = m.optString("text");
+                    if (mt.length() > 700) mt = mt.substring(0, 700) + "…";
                     user.append("user".equals(m.optString("role")) ? name + ": " : "Agent: ")
-                        .append(m.optString("text")).append("\n");
+                        .append(mt).append("\n");
                 }
                 String raw;
+                // v3.33 hard chat timeout: "Thinking…" can never hang
+                // forever. The call runs on a worker; on timeout the UI
+                // is freed with an honest reply (task held pending).
+                final String[] rawBox = {null};
+                final Exception[] errBox = {null};
+                Thread chatWorker = new Thread(() -> {
+                try {
                 if (deep) {
                     // Stage 1: decompose into sub-questions.
                     runOnUiThread(() -> { if (researchProgress != null)
@@ -1358,12 +1422,24 @@ handleIntentExtras(intent);
                         + "appended after the JSON by the system are fine to keep).";
                     String deepUser = user.toString()
                         + (subs.isEmpty() ? "" : "\n\nSUB-QUESTIONS TO COVER:\n" + subs);
-                    raw = llm.completeDeep(deepSystem, deepUser).trim();
+                    rawBox[0] = llm.completeDeep(deepSystem, deepUser).trim();
                     runOnUiThread(() -> { if (researchProgress != null)
                         researchProgress.setText("🔎 Putting the answer together…"); });
                 } else {
-                    raw = llm.completePlain(system, user.toString()).trim();
+                    rawBox[0] = llm.completePlain(system, user.toString()).trim();
                 }
+                } catch (Exception e) { errBox[0] = e; }
+                }, "tappilot-chat-llm");
+                chatWorker.setDaemon(true);
+                chatWorker.start();
+                chatWorker.join(deep ? 120000 : 45000);
+                if (chatWorker.isAlive())
+                    throw new Exception("⏱️ Reply is taking too long ("
+                        + (deep ? 120 : 45) + "s) — connection/model slow. "
+                        + "Task hole 'start' likho, ami shuru kore dibo; "
+                        + "na hole abar bolo.");
+                if (errBox[0] != null) throw errBox[0];
+                raw = rawBox[0] == null ? "" : rawBox[0];
                 try {
                     JSONObject o = LlmClient.parseAction(raw);
                     reply = o.optString("reply", "").trim();
