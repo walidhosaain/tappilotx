@@ -27,6 +27,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -152,6 +153,14 @@ public class AgentService extends Service implements VoiceController.Host {
     private String currentPlanText = "";
     private static volatile String cachedApps = null;
     private java.util.List<String> currentHistory;
+    // v3.35 completion gate: last judge verdict detail (worker thread).
+    private volatile double lastJudgeConfidence = -1;
+    // v3.38: ledger of the running task, for judge/deterministic
+    // completion gates (worker thread writes, same thread reads).
+    private volatile TaskLedger currentLedger = null;
+    private volatile boolean lastJudgeVerified = false;
+    private volatile String lastJudgeEvidence = "";
+    private volatile String lastJudgeMissing = "";
 
     static final String SYSTEM_PROMPT =
         "You are TapPilotX, an operator agent controlling an Android phone for the user "
@@ -159,7 +168,7 @@ public class AgentService extends Service implements VoiceController.Host {
         + "screen as a list of elements with [index], and your step history.\n"
         + "Reply with ONE JSON object ONLY — no markdown, no extra text:\n"
         + "{\"action\":\"click|tap|long_click|type|type_keyboard|ime_action|key_event|clear_text|swipe|scroll|scroll_down|scroll_up|scroll_left|scroll_right|back|home|recents|notifications|"
-        + "open_app|clipboard|wait|ask_user|confirm|done\",\"index\":-1,\"text\":\"\",\"x\":0,\"y\":0,"
+        + "open_app|clipboard|adjust|wait|ask_user|confirm|done\",\"index\":-1,\"text\":\"\",\"x\":0,\"y\":0,"
         + "\"x2\":0,\"y2\":0,\"nx\":-1,\"ny\":-1,\"app\":\"\",\"confidence\":0.9,\"target\":\"exact visible label of the element you will tap\","
         + "\"reason\":\"\",\"message\":\"\"}\n"
         + "Rules:\n"
@@ -186,6 +195,13 @@ public class AgentService extends Service implements VoiceController.Host {
         + "\"Download anyway\", \"Keep\", \"Open\" and click the right one (confirm if asked). "
         + "If nothing seems to happen, use action=notifications to check download progress, "
         + "then back. A download may take a while — wait and re-check before re-tapping Download.\n"
+        + "- SLIDERS (v3.34): an element flagged slider shows value= and range= "
+        + "(font size, brightness, volume). NEVER click/tap a slider centre — that "
+        + "jumps it to the middle value. To change it exactly one level use "
+        + "action=adjust, index=slider [index], text=increase or decrease; then "
+        + "re-read the new value= to verify exactly one level changed. If the "
+        + "toggle/switch already shows checked for the wanted state, do NOT click "
+        + "it again (that turns it off).\n"
         + "- type / type_keyboard: put the text in \"text\" and the editable element index in \"index\". "
         + "type_keyboard types character-by-character like a real keyboard (use it for search boxes). "
         + "clear_text empties the editable element in \"index\".\n"
@@ -218,7 +234,10 @@ public class AgentService extends Service implements VoiceController.Host {
         + "- open_app: app = visible app name or package name.\n"
         + "- One small step at a time. After each action you will see the new screen.\n"
         + "- Verify from the screen that the task is really complete before action=done; "
-        + "message = short completion summary.\n"
+        + "message = short completion summary. COMPLETION (v3.35): claim done ONCE "
+        + "when the end state is visible. NEVER loop back/scroll/wait just to "
+        + "'check whether it is complete' — if unsure, claim done and the app "
+        + "asks the user Yes/No on screen; repeated checking is banned.\n"
         + "- ask_user when the task is ambiguous, information is missing, or a password/OTP/PIN "
         + "is needed. NEVER type passwords, OTPs or PINs yourself.\n"
         + "- confirm ONLY before important actions: password entry, sign-in/log-in, payment, "
@@ -745,10 +764,27 @@ public class AgentService extends Service implements VoiceController.Host {
                 history.add("PLAN (follow it, adapt if screen differs): " + planText.replace('\n', ';')
                     + (doneCheck.isEmpty() ? "" : " | DONE WHEN: " + doneCheck));
             }
+            // v3.37 structured task ledger: subgoal states + evidence,
+            // so completed work is never repeated (Walid: agent forgot
+            // Accessibility player was already ON and re-entered it).
+            TaskLedger ledger = TaskLedger.fromTask(task);
+            currentLedger = ledger;
+            log("🧾 " + ledger.statusLine());
             int consecutiveFails = 0;
             int lastVisionStep = -10;
             String lastVisionPkg = "";
             int verifyAttempts = 0;
+            // v3.35 completion-loop gate state.
+            int completionPopupCooldownUntilStep = 0;
+            int checkingStreak = 0;
+            boolean completionSuspected = false;
+            String completionSuspectWhy = "";
+            String lastJudgeMissingKey = "";
+            int sameJudgeMissingCount = 0;
+            // v3.36: unnamed-element taps keyed independently of shifting
+            // indices/screen hash (Downloads rows kept resetting guards).
+            java.util.Map<String, Integer> unnamedTapCounts = new java.util.HashMap<>();
+            lastJudgeConfidence = -1; // no stale % from a previous task
 
             for (int step = 1; stepLimit == 0 || step <= stepLimit; step++) {
                 if (!waitWhilePaused()) { log("⏹ Stopped."); return; }
@@ -759,7 +795,11 @@ public class AgentService extends Service implements VoiceController.Host {
                 // this step so the extra command is drained into the
                 // prompt and done FIRST, then the main task resumes.
                 boolean extraPending = extraInterrupt || !extraCommands.isEmpty();
+                long stepT0 = System.currentTimeMillis();
+                long treeT0 = stepT0;
                 String screen = access.snapshot();
+                long treeMs = System.currentTimeMillis() - treeT0;
+                boolean judgedThisStep = false;
                 String fg = access.foregroundPackage();
 
                 // v3.6 YouTube ad TYPES (no LLM call burned):
@@ -784,7 +824,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         if (!skipKey.equals(ytSkipKey)) { ytSkipKey = skipKey; ytSkipAttempts = 0; }
                         ytSkipAttempts++;
                         setOverlayVisible(false);
-                        try { access.clickIndexDetailed(skip.index, ytSkipAttempts > 2); }
+                        try { access.clickIndexDetailed(skip.index, ytSkipAttempts > 2 && !accessibilityOnly(task), accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                         history.add("Step " + step + ": there was a YouTube PRE-ROLL ad — Skip ad "
                             + "was auto-clicked. Now verify the real video is playing; "
@@ -811,7 +851,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         updateOverlay("📜 Scrolling past the Sponsored card…");
                         cursorWheelScroll("down");
                         setOverlayVisible(false);
-                        try { access.scrollDown(); }
+                        try { access.scrollContent("down", 1f, accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                         history.add("Step " + step + ": there was a YouTube FEED Sponsored card "
                             + "(NOT a skippable ad) — scrolled past it with scroll_down. Now "
@@ -878,12 +918,12 @@ public class AgentService extends Service implements VoiceController.Host {
                             }
                             setOverlayVisible(false);
                             String m;
-                            try { m = access.clickIndexDetailed(install.index, false); } // v3.32 node first, verified below + tap retry
+                            try { m = access.clickIndexDetailed(install.index, false, accessibilityOnly(task)); } // v3.32 node first, verified below + tap retry
                             finally { setOverlayVisible(true); }
                             boolean installing = waitPlayStoreExactInstalling(access, exact, 6000);
                             String afterPs = access.snapshot();
                             if (!installing && !"failed".equals(m)
-                                    && psInstallAttempts < 3
+                                    && psInstallAttempts < 3 && !accessibilityOnly(task)
                                     && !extraInterrupt && extraCommands.isEmpty()) {
                                 psInstallAttempts++;
                                 // Short exact-centre tap retry, verify again.
@@ -926,7 +966,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             exact.label(), true);
                         cursorClickRipple(exact.bounds);
                         setOverlayVisible(false);
-                        try { access.clickIndexDetailed(exact.index, false); } // v3.32 node first
+                        try { access.clickIndexDetailed(exact.index, false, accessibilityOnly(task)); } // v3.32 node first
                         finally { setOverlayVisible(true); }
                         history.add("Step " + step + ": Play Store exact app \""
                             + clip(exact.label()) + "\" was first/visible (not sponsored) "
@@ -935,6 +975,51 @@ public class AgentService extends Service implements VoiceController.Host {
                         sleep(900);
                         continue;
                         }
+                    }
+                }
+
+                // v3.36 Downloads/APK completion: a matching .apk already
+                // sitting in Downloads (Walid screenshot: SnapTube .apk,
+                // "Just now") is end-state evidence. Download-only tasks
+                // auto-stop; install/ambiguous tasks ask Yes/No instead
+                // of repeatedly tapping the unnamed file row.
+                if (step > 1 && !extraPending) {
+                    String dlEvidence = downloadsApkEvidence(task, access, fg);
+                    if (dlEvidence != null && dlEvidence.startsWith("VERIFIED")) {
+                        log("🎉 Complete: " + dlEvidence.substring(9).trim());
+                        finishedStatus = "done";
+                        updateOverlay("🎉 Complete");
+                        recordStep("🎉 Complete", "done");
+                        if (voiceOn && voice != null)
+                            voice.speakImportant("Task complete. Download hoye geche.");
+                        return;
+                    }
+                    if (dlEvidence != null && dlEvidence.startsWith("SUSPECT")
+                            && step >= completionPopupCooldownUntilStep) {
+                        int ans = askCompletionApproval(
+                            dlEvidence.substring(8).trim(), 0.85);
+                        if (ans > 0) {
+                            log("🎉 Complete (user approved): " + dlEvidence);
+                            finishedStatus = "done";
+                            updateOverlay("🎉 Complete");
+                            recordStep("🎉 Complete", "done");
+                            return;
+                        }
+                        if (ans < 0) {
+                            finishedStatus = "stopped";
+                            log("⏹ Completion approval timed out/unavailable "
+                                + "— stopped instead of tapping the Downloads "
+                                + "file repeatedly (not verified complete).");
+                            updateOverlay("⏹ Stopped");
+                            return;
+                        }
+                        completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                        history.add("USER APPROVAL at step " + step
+                            + ": user tapped NO — the downloaded file in "
+                            + "Downloads is NOT the finished task yet. Do the "
+                            + "concrete next step (e.g. open/install it if the "
+                            + "task asked), do not repeatedly tap unnamed rows.");
+                        continue;
                     }
                 }
 
@@ -955,9 +1040,18 @@ public class AgentService extends Service implements VoiceController.Host {
                 // v3.25: periodic judge — if the task already finished
                 // (download done, in game, firing, song playing...) stop
                 // and say complete instead of taking more actions.
-                if (step >= 4 && step % 4 == 0 && !extraPending) {
-                    String judged = judgeComplete(llm, task, doneCheck, access);
+                // v3.37: judge every 6 steps (was 4) and not while the
+                // ledger still has pending subgoals with recent progress
+                // — that extra LLM call blocked the step for seconds.
+                if (step >= 6 && step % 6 == 0 && !extraPending
+                        && step >= completionPopupCooldownUntilStep
+                        && (ledger.allCompleted() || consecutiveFails > 0
+                            || step % 12 == 0)) {
+                    judgedThisStep = true;
+                    String judged = judgeComplete(llm, task, doneCheck, access, screen);
                     if (judged != null && judged.startsWith("VERIFIED")) {
+                        // 100%-tier proof (deterministic or judge >=0.95):
+                        // auto-stop, no approval needed.
                         log("🎉 Complete: " + judged.substring(11).trim());
                         finishedStatus = "done";
                         updateOverlay("🎉 Complete");
@@ -966,9 +1060,85 @@ public class AgentService extends Service implements VoiceController.Host {
                             voice.speakImportant("Task complete.");
                         return;
                     }
-                    if (judged != null)
+                    if (judged != null && judged.startsWith("SUSPECT")) {
+                        // Likely complete but NOT 100% — ask the user
+                        // on screen instead of looping verify/back/scroll.
+                        completionSuspected = true;
+                        completionSuspectWhy = judged;
+                        if (step >= completionPopupCooldownUntilStep) {
+                            int ans = askCompletionApproval(judged,
+                                lastJudgeConfidence);
+                            if (ans > 0) {
+                                log("🎉 Complete (user approved): " + judged);
+                                finishedStatus = "done";
+                                updateOverlay("🎉 Complete");
+                                recordStep("🎉 Complete", "done");
+                                return;
+                            }
+                            if (ans < 0) {
+                                finishedStatus = "stopped";
+                                log("⏹ Completion approval timed out/unavailable "
+                                    + "— stopped to prevent a verify loop "
+                                    + "(not marked verified complete).");
+                                updateOverlay("⏹ Stopped");
+                                return;
+                            }
+                            completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                            completionSuspected = false;
+                            checkingStreak = 0;
+                            history.add("USER APPROVAL at step " + step
+                                + ": user tapped NO — task is NOT complete "
+                                + "yet. Do the concrete missing step now; do "
+                                + "NOT loop back/scroll/wait to 'check "
+                                + "completion', and do not claim done again "
+                                + "until real progress is made.");
+                            continue;
+                        }
+                    } else if (judged != null) {
+                        String missKey = judged.trim().toLowerCase(Locale.US);
+                        if (missKey.equals(lastJudgeMissingKey))
+                            sameJudgeMissingCount++;
+                        else { lastJudgeMissingKey = missKey; sameJudgeMissingCount = 1; }
                         history.add("JUDGE at step " + step + ": not complete yet — "
-                            + judged + ". Adapt the plan to finish exactly this.");
+                            + judged + ". Adapt the plan to finish exactly this. "
+                            + "Do NOT repeatedly back/scroll/wait to re-check; "
+                            + "do the missing concrete action.");
+                    }
+                }
+
+                // v3.37 deterministic toggle fast path (no LLM call):
+                // a pending toggle subgoal whose exact switch is visible
+                // is completed instantly if already in the wanted state,
+                // or clicked directly if not. This is the exact Walid
+                // case: Accessibility player already ON must never be
+                // re-entered; the agent moves to the next subgoal.
+                if (!extraPending) {
+                    boolean ledgerMoved = true;
+                    while (ledgerMoved) {
+                        ledgerMoved = false;
+                        for (PhoneAccessService.Element te : access.elements()) {
+                            if (!te.checkable) continue;
+                            String teLabel = ledgerLabel(access, te);
+                            TaskLedger.Subgoal tg =
+                                ledger.pendingToggleFor(teLabel);
+                            if (tg == null) continue;
+                            boolean wantOn = tg.toggleOn;
+                            if (te.checked == wantOn) {
+                                ledger.markCompleted(tg, "\"" + clip(teLabel)
+                                    + "\" switch already " + (wantOn ? "ON" : "OFF")
+                                    + " (accessibility checked=" + te.checked + ")");
+                                log("🧾 Ledger: subgoal done — " + clip(tg.text)
+                                    + " (switch already " + (wantOn ? "ON" : "OFF")
+                                    + ", no repeat). " + ledger.statusLine());
+                                history.add("LEDGER: subgoal \"" + clip(tg.text)
+                                    + "\" is COMPLETED (switch already "
+                                    + (wantOn ? "ON" : "OFF") + "). Do NOT re-enter "
+                                    + "or re-toggle it; do the next subgoal.");
+                                ledgerMoved = true;
+                            }
+                            break;
+                        }
+                    }
                 }
 
                 // Banking / payment app gate (ask once per package per run).
@@ -993,7 +1163,14 @@ public class AgentService extends Service implements VoiceController.Host {
                 // v3.26: deterministic/judge snapshots above replaced the
                 // element list while `screen` stayed step-start — refresh
                 // both together so badges, indices and prompt text match.
-                screen = access.snapshot();
+                // v3.37 speed: reuse the step-start snapshot (one tree
+                // traversal per step, not two). Only re-snapshot when
+                // the judge replaced the element list this step.
+                if (judgedThisStep) {
+                    long rt0 = System.currentTimeMillis();
+                    screen = access.snapshot();
+                    treeMs += System.currentTimeMillis() - rt0;
+                }
                 fg = access.foregroundPackage();
                 List<PhoneAccessService.Element> promptElements = access.elements();
                 boolean passwordScreen = false;
@@ -1078,7 +1255,8 @@ public class AgentService extends Service implements VoiceController.Host {
                         + "do not replace the main task): ")
                         .append(priorityExtra).append("\n\n");
                 user.append("TASK: ").append(task).append("\n\n");
-                if (!planText.isEmpty())
+                user.append(ledger.promptBlock()).append("\n");
+                if (step == 1 && !planText.isEmpty())
                     user.append("PLAN:\n").append(planText).append("\n")
                         .append(doneCheck.isEmpty() ? "" : "DONE WHEN: " + doneCheck + "\n")
                         .append("\n");
@@ -1106,17 +1284,26 @@ public class AgentService extends Service implements VoiceController.Host {
                 }
                 if (!apps.isEmpty() && step == 1)
                     user.append("Installed apps (name=package): ").append(apps).append("\n\n");
-                user.append(Agents.rolePrompt(task, false));
-                String memCtx = Handbook.contextFor(prefs, task);
-                if (!memCtx.isEmpty()) user.append(memCtx).append("\n");
-                String resHint = Handbook.resourceHint(this);
-                if (!resHint.isEmpty()) user.append(resHint).append("\n");
-                user.append("STEP HISTORY:\n");
-                java.util.List<String> histView = Handbook.compressHistory(history);
+                if (step == 1) {
+                    user.append(Agents.rolePrompt(task, false));
+                    String memCtx = Handbook.contextFor(prefs, task);
+                    if (!memCtx.isEmpty()) user.append(memCtx).append("\n");
+                    String resHint = Handbook.resourceHint(this);
+                    if (!resHint.isEmpty()) user.append(resHint).append("\n");
+                }
+                user.append("RECENT HISTORY (ledger above is the source of "
+                    + "truth for what is done):\n");
+                // v3.37: last 12 entries, clipped — the ledger carries
+                // completed-state, so 30 verbose entries only slowed
+                // every LLM call.
+                java.util.List<String> histView = new ArrayList<>();
+                for (int hi = Math.max(0, history.size() - 12);
+                        hi < history.size(); hi++)
+                    histView.add(clip(history.get(hi), 170));
                 if (histView.isEmpty()) user.append("(none yet)\n");
                 for (String h : histView) user.append("- ").append(h).append('\n');
                 user.append("\nCURRENT SCREEN:\n").append(screen);
-                String ctxHint = contextHint(task, fg, access);
+                String ctxHint = contextHint(task, fg, access, ledger);
                 if (!ctxHint.isEmpty()) user.append("\n").append(ctxHint).append("\n");
                 user.append("\nReply with ONE JSON action only.");
                 priorityExtra = ""; // injected once at top; history keeps it
@@ -1136,6 +1323,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         + "Never guess an index you cannot see on the image; if the "
                         + "target is not visible, scroll/back instead of tapping.";
                 }
+                long llmT0 = System.currentTimeMillis();
                 for (int attempt = 0; attempt < 2 && a == null; attempt++) {
                     String raw;
                     try {
@@ -1172,7 +1360,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             log("⚠️ Step " + step + ": the LLM gave a wrong reply; asking again with a correction…");
                             prompt = user.toString() + "\n\nYour previous reply was invalid ("
                                 + e.getMessage() + "). Reply with ONE valid JSON action object only, "
-                                + "action must be one of click,tap,long_click,type,type_keyboard,ime_action,key_event,clear_text,swipe,scroll,scroll_down,scroll_up,scroll_left,scroll_right,back,home,"
+                                + "action must be one of click,tap,long_click,adjust,type,type_keyboard,ime_action,key_event,clear_text,swipe,scroll,scroll_down,scroll_up,scroll_left,scroll_right,back,home,"
                                 + "recents,notifications,open_app,clipboard,clipboard_set,open_url,undo,wait,ask_user,confirm,done.";
                         } else {
                             log("❌ The LLM keeps giving wrong replies — task stopped. Try again.");
@@ -1182,6 +1370,7 @@ public class AgentService extends Service implements VoiceController.Host {
                     }
                 }
                 if (a == null) return;
+                long llmMs = System.currentTimeMillis() - llmT0;
                 String action = a.optString("action", "").trim().toLowerCase(Locale.US);
                 // v3.1: vision taps arrive as 0-1000 relative coords; convert
                 // here so image-vs-screen pixel confusion cannot misplace taps.
@@ -1196,23 +1385,52 @@ public class AgentService extends Service implements VoiceController.Host {
                     }
                 }
                 int index = a.optInt("index", -1);
-                // v3.33 accessibility-only enforcement: no coordinate taps.
-                if (accessibilityOnly(task) && action.equals("tap")) {
+                // v3.33/v3.34 accessibility-only enforcement: no coordinate
+                // taps. Convert ONLY when the point is inside an element
+                // (v3.33 fell back to the NEAREST clickable anywhere, and
+                // if none existed the coordinate tap still executed).
+                if (accessibilityOnly(task)
+                        && (action.equals("tap")
+                            || (action.equals("long_click") && index < 0))) {
                     int tx = (int) a.optDouble("x"), ty = (int) a.optDouble("y");
-                    int bestIdx = -1; long bestD = Long.MAX_VALUE;
+                    int bestIdx = -1; long bestArea = Long.MAX_VALUE;
                     for (PhoneAccessService.Element pe : promptElements) {
                         if (!(pe.clickable || pe.editable || pe.checkable)) continue;
-                        if (pe.bounds.contains(tx, ty)) { bestIdx = pe.index; break; }
-                        long dx = pe.bounds.centerX() - tx, dy = pe.bounds.centerY() - ty;
-                        long d = dx * dx + dy * dy;
-                        if (d < bestD) { bestD = d; bestIdx = pe.index; }
+                        if (!pe.bounds.contains(tx, ty)) continue;
+                        long area = (long) pe.bounds.width() * pe.bounds.height();
+                        if (area < bestArea) { bestArea = area; bestIdx = pe.index; }
                     }
                     if (bestIdx >= 0) {
-                        log("♿ Accessibility-only: coordinate tap converted to element click [" + bestIdx + "].");
-                        action = "click"; index = bestIdx;
-                        try { a.put("action", "click"); a.put("index", bestIdx); }
+                        log("♿ Accessibility-only: coordinate " + action
+                            + " converted to element [" + bestIdx + "].");
+                        if (action.equals("tap")) action = "click";
+                        index = bestIdx;
+                        try { a.put("action", action); a.put("index", bestIdx); }
                         catch (Exception ignored) {}
+                    } else {
+                        log("♿ Accessibility-only: coordinate " + action
+                            + " blocked — no element at that point; pick an [index].");
+                        history.add("Step " + step + ": BLOCKED coordinate " + action
+                            + " (accessibility-only task, no screenshots/coordinate "
+                            + "clicks). Choose the exact element by [index] from the "
+                            + "accessibility list, scroll, or go back.");
+                        action = "wait"; index = -1;
+                        try { a.put("action", "wait"); } catch (Exception ignored) {}
                     }
+                }
+                if (accessibilityOnly(task) && action.equals("swipe")) {
+                    double dx = a.optDouble("x2") - a.optDouble("x");
+                    double dy = a.optDouble("y2") - a.optDouble("y");
+                    String dirTxt = a.optString("text", "").toLowerCase(Locale.US);
+                    String conv;
+                    if (dirTxt.contains("down")) conv = "scroll_up";
+                    else if (dirTxt.contains("left")) conv = "scroll_right";
+                    else if (dirTxt.contains("right")) conv = "scroll_left";
+                    else if (Math.abs(dx) > Math.abs(dy)) conv = dx < 0 ? "scroll_right" : "scroll_left";
+                    else conv = dy > 0 ? "scroll_up" : "scroll_down";
+                    log("♿ Accessibility-only: coordinate swipe converted to " + conv + " (node scroll).");
+                    action = conv; index = -1;
+                    try { a.put("action", conv); a.put("text", ""); } catch (Exception ignored) {}
                 }
                 String text = a.optString("text", "");
                 String reason = a.optString("reason", "");
@@ -1233,6 +1451,80 @@ public class AgentService extends Service implements VoiceController.Host {
                     targetLabel0, reason);
                 updateOverlay(stepLabel);
                 currentStatus = stepLabel;
+
+                // --- v3.35 checking-loop intercept: repeated
+                // back/scroll/wait whose reason is only "checking if
+                // complete" is the exact loop Walid reported. Second
+                // one in a row -> on-screen Yes/No approval INSTEAD of
+                // executing it. Yes = finish now, No = allow this one
+                // action and continue (popup cooldown, no re-ask loop).
+                {
+                    String chkHay = (reason + " " + message).toLowerCase(Locale.US);
+                    boolean checkingAction = action.equals("back")
+                        || action.equals("home") || action.equals("recents")
+                        || action.equals("wait") || action.startsWith("scroll");
+                    // Narrow phrases only (v3.39 audit: broad
+                    // "verif"/"complete"/"finish" counted two legit
+                    // Backs — "player verified ON, going back" then
+                    // "toggle complete, back for the song" — as a
+                    // checking loop and popped Yes/No mid-task; a
+                    // 10s timeout then stopped the task before the
+                    // song). Checking = asking whether it is done.
+                    boolean checkingReason = chkHay.contains("checking")
+                        || chkHay.contains("check if")
+                        || chkHay.contains("check whether")
+                        || chkHay.contains("check kore")
+                        || chkHay.contains("verify if")
+                        || chkHay.contains("verify whether")
+                        || chkHay.contains("verifying completion")
+                        || chkHay.contains("verify completion")
+                        || chkHay.contains("is it complete")
+                        || chkHay.contains("is it done")
+                        || chkHay.contains("is it finished")
+                        || chkHay.contains("complete hoyeche kina")
+                        || chkHay.contains("shesh hoyeche kina")
+                        || chkHay.contains("sesh hoyeche kina")
+                        || chkHay.contains("complete kina")
+                        || chkHay.contains("shesh kina");
+                    if (checkingAction && checkingReason) checkingStreak++;
+                    else if (isExecutable(action) && !checkingAction)
+                        checkingStreak = 0;
+                    if (checkingStreak >= 2
+                            && step >= completionPopupCooldownUntilStep
+                            && !extraPending) {
+                        completionSuspected = true;
+                        completionSuspectWhy = "repeated checking ("
+                            + action + ": " + clip(reason) + ")";
+                        int ans = askCompletionApproval(
+                            "Agent bar bar check korche kaj shesh hoyeche kina "
+                            + "(" + action + "). " + clip(reason),
+                            lastJudgeConfidence);
+                        if (ans > 0) {
+                            log("🎉 Complete (user approved, checking loop stopped).");
+                            finishedStatus = "done";
+                            updateOverlay("🎉 Complete");
+                            recordStep("🎉 Complete", "done");
+                            return;
+                        }
+                        if (ans < 0) {
+                            finishedStatus = "stopped";
+                            log("⏹ Completion approval timed out/unavailable "
+                                + "— stopped to prevent a checking loop "
+                                + "(not marked verified complete).");
+                            updateOverlay("⏹ Stopped");
+                            return;
+                        }
+                        completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                        completionSuspected = false;
+                        checkingStreak = 0;
+                        history.add("USER APPROVAL at step " + step
+                            + ": user tapped NO — task is NOT complete yet. "
+                            + "Continue with the concrete missing action; "
+                            + "do NOT loop back/scroll/wait to 'check "
+                            + "completion' again.");
+                        // fall through: execute this one action
+                    }
+                }
 
                 // --- v3.6 intercepts: known-wrong moves converted ---
                 // YouTube FEED Sponsored card: waiting/clicking the ad is
@@ -1306,6 +1598,85 @@ public class AgentService extends Service implements VoiceController.Host {
                     scrollDownStreak++;
                 } else if (!action.equals("wait")) {
                     scrollDownStreak = 0;
+                }
+
+                // --- v3.36 unnamed-element tap guard ---
+                // Downloads/file rows often expose only android.view.View
+                // with no text/desc. Index + screen hash shift between
+                // snapshots, so the old repeat guard reset and the agent
+                // tapped the same unnamed row forever, overlay showing
+                // "Tapping android.view.Vi...". Key by package + class +
+                // coarse bounds instead; 3rd such tap never executes —
+                // judge, then Yes/No approval, then stop/continue.
+                // v3.39: an unnamed switch that is a ledger toggle
+                // target is exempt — the ledger repeat guard below
+                // owns its repeats. Counting it here meant the legit
+                // ON tap (1) + two ledger-blocked repeats (2,3)
+                // triggered judge/Yes-No instead of the ledger
+                // redirect, and a No then re-opened the loop.
+                if ((action.equals("click") || action.equals("tap")
+                        || action.equals("long_click"))
+                        && el0 != null && el0.unnamed() && !extraPending
+                        && !isLedgerToggleTarget(access, el0, ledger)) {
+                    String uKey = fg + "|" + action + "|" + el0.cls + "|"
+                        + (el0.bounds.centerX() / 128) + ","
+                        + (el0.bounds.centerY() / 128) + "|"
+                        + (el0.bounds.width() / 128) + "x"
+                        + (el0.bounds.height() / 128);
+                    int uCount = unnamedTapCounts.merge(uKey, 1, Integer::sum);
+                    if (uCount >= 3) {
+                        log("🔁 Unnamed item tapped repeatedly with no progress "
+                            + "— verifying instead of tapping again.");
+                        String dlEvidence = downloadsApkEvidence(task, access, fg);
+                        String judged = dlEvidence != null ? dlEvidence
+                            : judgeComplete(llm, task, doneCheck, access);
+                        if (judged != null && judged.startsWith("VERIFIED")) {
+                            log("🎉 Complete: " + judged.substring(9).trim());
+                            finishedStatus = "done";
+                            updateOverlay("🎉 Complete");
+                            recordStep("🎉 Complete", "done");
+                            return;
+                        }
+                        if (step >= completionPopupCooldownUntilStep) {
+                            int ans = askCompletionApproval(
+                                judged != null && judged.startsWith("SUSPECT")
+                                    ? judged.substring(8).trim()
+                                    : "Agent ekta unnamed item bar bar tap korche, "
+                                      + "screen e progress hocche na. Kaj ta ki "
+                                      + "complete hoye geche?",
+                                lastJudgeConfidence);
+                            if (ans > 0) {
+                                log("🎉 Complete (user approved, unnamed-tap loop stopped).");
+                                finishedStatus = "done";
+                                updateOverlay("🎉 Complete");
+                                recordStep("🎉 Complete", "done");
+                                return;
+                            }
+                            if (ans < 0) {
+                                finishedStatus = "stopped";
+                                log("⏹ Completion approval timed out/unavailable "
+                                    + "— stopped to prevent an unnamed-tap loop "
+                                    + "(not marked verified complete).");
+                                updateOverlay("⏹ Stopped");
+                                return;
+                            }
+                            completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                            unnamedTapCounts.put(uKey, 0);
+                            history.add("USER APPROVAL at step " + step
+                                + ": user tapped NO — task is NOT complete. "
+                                + "Do NOT tap that unnamed item again; pick a "
+                                + "named element / different concrete step.");
+                            recordStep(stepLabel, "failed");
+                            sleep(500);
+                            continue;
+                        }
+                        history.add("Step " + step + ": LOOP GUARD — unnamed "
+                            + "item tap blocked after repeated no-progress taps. "
+                            + "Pick a named element or claim done for approval.");
+                        recordStep(stepLabel, "failed");
+                        sleep(500);
+                        continue;
+                    }
                 }
 
                 // --- v3.27 repeat loop guard, v3.28 audit fix ---
@@ -1393,6 +1764,30 @@ public class AgentService extends Service implements VoiceController.Host {
                                     recordStep("🎉 Complete", "done");
                                     return;
                                 }
+                                if (!alreadyBanned && judged != null
+                                        && judged.startsWith("SUSPECT")
+                                        && step >= completionPopupCooldownUntilStep) {
+                                    int ans = askCompletionApproval(judged,
+                                        lastJudgeConfidence);
+                                    if (ans > 0) {
+                                        log("🎉 Complete (user approved): " + judged);
+                                        finishedStatus = "done";
+                                        updateOverlay("🎉 Complete");
+                                        recordStep("🎉 Complete", "done");
+                                        return;
+                                    }
+                                    if (ans < 0) {
+                                        finishedStatus = "stopped";
+                                        log("⏹ Completion approval timed out/"
+                                            + "unavailable — stopped to prevent "
+                                            + "a loop (not verified complete).");
+                                        updateOverlay("⏹ Stopped");
+                                        return;
+                                    }
+                                    completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                                    completionSuspected = false;
+                                    checkingStreak = 0;
+                                }
                                 history.add("Step " + step + ": LOOP GUARD — \""
                                     + action + "\" on \"" + clip(rTarget)
                                     + "\" was already executed 2 times and is now "
@@ -1438,6 +1833,41 @@ public class AgentService extends Service implements VoiceController.Host {
                 if (looped) {
                     bannedSigs.add(loopKey);
                     bannedSigs.add(signature);
+                    // v3.35: if completion is suspected, ask the user
+                    // BEFORE the scroll/back escape dance — that dance
+                    // is exactly the loop Walid saw after the work was
+                    // already done.
+                    if ((completionSuspected || checkingStreak >= 1
+                            || sameJudgeMissingCount >= 2)
+                            && step >= completionPopupCooldownUntilStep
+                            && !extraPending) {
+                        int ans = askCompletionApproval(
+                            "Kaj ta mone hocche complete, kintu agent loop e "
+                            + "atke jacche (" + action + "). "
+                            + completionSuspectWhy,
+                            lastJudgeConfidence);
+                        if (ans > 0) {
+                            log("🎉 Complete (user approved, loop stopped).");
+                            finishedStatus = "done";
+                            updateOverlay("🎉 Complete");
+                            recordStep("🎉 Complete", "done");
+                            return;
+                        }
+                        if (ans < 0) {
+                            finishedStatus = "stopped";
+                            log("⏹ Completion approval timed out/unavailable "
+                                + "— stopped to prevent a loop "
+                                + "(not marked verified complete).");
+                            updateOverlay("⏹ Stopped");
+                            return;
+                        }
+                        completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                        completionSuspected = false;
+                        checkingStreak = 0;
+                        history.add("USER APPROVAL at step " + step
+                            + ": user tapped NO — task is NOT complete yet; "
+                            + "continue with a different concrete action.");
+                    }
                     String alt;
                     int stage = escapeStage++;
                     log("🔁 Stuck in a loop (" + action + ") — changing strategy, "
@@ -1448,7 +1878,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         cursorWheelScroll(dir);
                         setOverlayVisible(false);
                         boolean ok;
-                        try { ok = access.scrollContent(dir); }
+                        try { ok = access.scrollContent(dir, 1f, accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                         alt = "scroll " + dir + " (context/opposite direction)"
                             + (ok ? "" : " — scroll failed, next stage goes back");
@@ -1459,12 +1889,14 @@ public class AgentService extends Service implements VoiceController.Host {
                     } else if (stage == 2) {
                         consecutiveFails = Math.max(consecutiveFails, 2);
                         lastVisionStep = -10;
-                        alt = "find the exact target centre with screenshot VISION and "
+                        alt = accessibilityOnly(task)
+                            ? "re-read the accessibility elements and click a DIFFERENT exact [index] (accessibility-only: no screenshot, no coordinate tap)"
+                            : "find the exact target centre with screenshot VISION and "
                             + "coordinate-tap it (nx,ny) — repeating the previous action is banned";
                     } else if (stage == 3) {
                         cursorWheelScroll("up");
                         setOverlayVisible(false);
-                        try { access.scrollContent("up"); }
+                        try { access.scrollContent("up", 1f, accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                         alt = "scroll UP back to the top and re-search/re-analyse — "
                             + "if the target is visible, tap it directly without scrolling";
@@ -1512,7 +1944,7 @@ public class AgentService extends Service implements VoiceController.Host {
                             && "feed".equals(youtubeAdState(access))) {
                         cursorWheelScroll("down");
                         setOverlayVisible(false);
-                        try { access.scrollDown(); }
+                        try { access.scrollContent("down", 1f, accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                         alt = "scrolled past the feed Sponsored card";
                     } else if (action.startsWith("scroll")) {
@@ -1615,16 +2047,30 @@ public class AgentService extends Service implements VoiceController.Host {
                         el0 = access.elementAt(index);
                         if (el0 != null) targetLabel0 = el0.label();
                     }
-                    if (!wantTarget.isEmpty() && index >= 0
-                            && !targetLabel0.toLowerCase(Locale.US)
-                                .contains(wantTarget.toLowerCase(Locale.US))
-                            && !wantTarget.toLowerCase(Locale.US)
-                                .contains(targetLabel0.toLowerCase(Locale.US))) {
+                    // v3.39: compare against the ROW label too. An
+                    // unnamed switch's label() is its raw class
+                    // (androidx...SwitchCompat) while the prompt
+                    // tells the model target = "exact visible label"
+                    // ("Accessibility player") — the old check
+                    // blocked every such tap, burned consecutive
+                    // fails and triggered screenshot vision on a
+                    // rich YouTube screen.
+                    String rowLab = el0 == null ? targetLabel0
+                        : ledgerLabel(access, el0);
+                    boolean targetOk = wantTarget.isEmpty()
+                        || labelContainsEither(targetLabel0, wantTarget)
+                        || labelContainsEither(rowLab, wantTarget);
+                    if (!targetOk && el0 != null)
+                        for (String cand : rowCandidateLabels(access, el0))
+                            if (labelContainsEither(cand, wantTarget)) {
+                                targetOk = true; break;
+                            }
+                    if (!wantTarget.isEmpty() && index >= 0 && !targetOk) {
                         log("🚫 Target mismatch: wanted \"" + clip(wantTarget)
-                            + "\" but the element is \"" + clip(targetLabel0) + "\" — tap blocked.");
+                            + "\" but the element is \"" + clip(rowLab) + "\" — tap blocked.");
                         history.add("Step " + step + ": PRE-TAP BLOCKED — target mismatch: "
                             + "wanted \"" + clip(wantTarget) + "\" but element [" + index
-                            + "] is \"" + clip(targetLabel0) + "\". Re-analyse and pick "
+                            + "] is \"" + clip(rowLab) + "\". Re-analyse and pick "
                             + "the correct element; never tap a mismatched element");
                         recordStep(stepLabel, "failed");
                         consecutiveFails++;
@@ -1656,7 +2102,7 @@ public class AgentService extends Service implements VoiceController.Host {
                     if (!exactVisible) {
                         cursorWheelScroll("down");
                         setOverlayVisible(false);
-                        try { access.scrollDown(); }
+                        try { access.scrollContent("down", 1f, accessibilityOnly(task)); }
                         finally { setOverlayVisible(true); }
                     }
                     sleep(900);
@@ -1677,6 +2123,60 @@ public class AgentService extends Service implements VoiceController.Host {
                     recordStep(stepLabel, "failed");
                     sleep(400);
                     continue;
+                }
+
+                // v3.37 deterministic repeat guard: never execute a
+                // click that repeats a COMPLETED ledger subgoal (unless
+                // live evidence contradicts it or user said No recently
+                // — handled inside the ledger). Redirect to next subgoal.
+                // v3.39: coordinate taps (index=-1, the fallback the
+                // prompt/history push after a failed click) used to
+                // bypass this guard entirely (el0==null) and could
+                // tap the completed switch back OFF. Resolve the
+                // element at / snapped-to from the point, mirroring
+                // snapToElement, and guard that.
+                PhoneAccessService.Element guardEl = el0;
+                if (guardEl == null && (action.equals("click")
+                        || action.equals("long_click")
+                        || action.equals("tap")))
+                    guardEl = elementAtPoint(access,
+                        (int) a.optDouble("x"), (int) a.optDouble("y"));
+                if ((action.equals("click") || action.equals("long_click")
+                        || action.equals("tap")) && guardEl != null) {
+                    // v3.38: an unnamed switch takes its row label; a
+                    // row-text click takes the row switch's checked
+                    // state, so evidence contradiction (switch really
+                    // OFF) reopens instead of blocking forever.
+                    Boolean checkedState = guardEl.checkable
+                        ? Boolean.valueOf(guardEl.checked)
+                        : rowSwitchChecked(access, guardEl);
+                    TaskLedger.Subgoal blocked = ledger.repeatBlock(
+                        ledgerLabel(access, guardEl), checkedState, step);
+                    // v3.39: also check each named label in the row
+                    // on its own — a nav row's joined label
+                    // ("Accessibility <summary words>") fails the
+                    // re-entry subset test, while its title alone
+                    // ("Accessibility") is exactly the re-entry.
+                    if (blocked == null)
+                        for (String cand
+                                : rowCandidateLabels(access, guardEl)) {
+                            blocked = ledger.repeatBlock(cand,
+                                checkedState, step);
+                            if (blocked != null) break;
+                        }
+                    if (blocked != null) {
+                        log("🧾 Repeat blocked: \"" + clip(blocked.text)
+                            + "\" already completed (" + clip(blocked.evidence)
+                            + ") — moving to the next subgoal instead.");
+                        history.add("Step " + step + ": BLOCKED repeat of "
+                            + "COMPLETED subgoal \"" + clip(blocked.text)
+                            + "\" (evidence: " + clip(blocked.evidence)
+                            + "). That work is DONE. Do the ACTIVE subgoal "
+                            + "from the ledger now; do not re-enter that screen.");
+                        recordStep(stepLabel, "failed");
+                        sleep(120);
+                        continue;
+                    }
                 }
 
                 // v3.4 mouse: move pointer smoothly onto the exact target,
@@ -1737,24 +2237,89 @@ public class AgentService extends Service implements VoiceController.Host {
                 switch (action) {
                     case "done": {
                         String doneMsg = !message.isEmpty() ? message : reason;
-                        // v2.6 verify-done: check the real end state before
-                        // believing "done"; re-plan on mismatch (max 2x).
-                        if (verifyAttempts < 2) {
+                        // v3.35 completion gate: 100%-tier proof auto-stops;
+                        // likely-but-unsure asks the user Yes/No on screen;
+                        // clearly-missing continues ONCE with the missing
+                        // step, a second failed done-claim asks the user
+                        // instead of looping verify/back/scroll forever
+                        // (old code blindly accepted the 3rd done claim).
+                        {
                             verifyAttempts++;
                             String verdict = verifyDone(llm, task, doneCheck, access);
-                            if (verdict != null && !verdict.startsWith("VERIFIED")) {
-                                log("🔎 Verify: the task is not complete yet — " + verdict);
-                                planText = planText + "\nAdapted: " + verdict; currentPlanText = planText; history.add("Step " + step + ": you claimed done (\""
-                                    + clip(doneMsg) + "\") but end-state verification FAILED: "
-                                    + verdict + ". Continue the task / re-plan; do not claim "
-                                    + "done again until the end state is visible.");
-                                recordStep(stepLabel, "failed");
-                                stepFailed = true;
-                                consecutiveFails++;
-                                sleep(600);
-                                break;
+                            boolean sureDone = verdict != null
+                                && verdict.startsWith("VERIFIED");
+                            boolean suspectDone = verdict != null
+                                && verdict.startsWith("SUSPECT");
+                            if (!sureDone) {
+                                boolean askUser = suspectDone
+                                    || verdict == null || verifyAttempts >= 2;
+                                if (askUser
+                                        && step >= completionPopupCooldownUntilStep) {
+                                    int ans = askCompletionApproval(
+                                        doneMsg + (verdict == null
+                                            ? " (verification unavailable)"
+                                            : " — " + verdict),
+                                        lastJudgeConfidence);
+                                    if (ans < 0) {
+                                        finishedStatus = "stopped";
+                                        log("⏹ Completion approval timed out/"
+                                            + "unavailable — stopped to prevent "
+                                            + "a verify loop (not marked "
+                                            + "verified complete).");
+                                        updateOverlay("⏹ Stopped");
+                                        return;
+                                    }
+                                    if (ans == 0) {
+                                        completionPopupCooldownUntilStep = step + 8; ledger.userSaidNo(step);
+                                        completionSuspected = false;
+                                        checkingStreak = 0;
+                                        history.add("USER APPROVAL at step " + step
+                                            + ": user tapped NO — task is NOT "
+                                            + "complete yet. Do the concrete "
+                                            + "missing step"
+                                            + (verdict == null ? ""
+                                                : " (" + verdict + ")")
+                                            + "; do NOT loop back/scroll/wait "
+                                            + "to check completion, and do not "
+                                            + "claim done again until real "
+                                            + "progress is made.");
+                                        recordStep(stepLabel, "failed");
+                                        stepFailed = true;
+                                        sleep(400);
+                                        break;
+                                    }
+                                    log("🎉 Done (user approved): " + doneMsg);
+                                } else if (askUser) {
+                                    // User already said No recently: block
+                                    // repeat done-claims during cooldown.
+                                    history.add("Step " + step + ": done claim "
+                                        + "BLOCKED — user recently said the "
+                                        + "task is NOT complete. Make real "
+                                        + "progress on the missing step first; "
+                                        + "do not check/back/scroll in a loop.");
+                                    recordStep(stepLabel, "failed");
+                                    stepFailed = true;
+                                    consecutiveFails++;
+                                    sleep(400);
+                                    break;
+                                } else {
+                                    completionSuspected = true;
+                                    completionSuspectWhy = verdict;
+                                    log("🔎 Verify: the task is not complete yet — " + verdict);
+                                    planText = planText + "\nAdapted: " + verdict; currentPlanText = planText; history.add("Step " + step + ": you claimed done (\""
+                                        + clip(doneMsg) + "\") but end-state verification FAILED: "
+                                        + verdict + ". Continue the task / re-plan; do not claim "
+                                        + "done again until the end state is visible, and do "
+                                        + "not loop back/scroll/wait just to re-check.");
+                                    recordStep(stepLabel, "failed");
+                                    stepFailed = true;
+                                    consecutiveFails++;
+                                    sleep(600);
+                                    break;
+                                }
+                            } else {
+                                log("🔎 Verify: " + verdict);
                             }
-                            if (verdict != null) log("🔎 Verify: " + verdict);
                         }
                         log("🎉 Done: " + doneMsg);
                         recordStep(stepLabel, "done");
@@ -1846,6 +2411,27 @@ public class AgentService extends Service implements VoiceController.Host {
                         } else {
                             consecutiveFails = 0;
                             escapeStage = 0;
+                            // v3.37 ledger evidence: a toggle now in the
+                            // wanted state completes its subgoal with
+                            // evidence, so it can never be repeated.
+                            for (PhoneAccessService.Element te : access.elements()) {
+                                if (!te.checkable) continue;
+                                String teLabel = ledgerLabel(access, te);
+                                TaskLedger.Subgoal tg =
+                                    ledger.pendingToggleFor(teLabel);
+                                if (tg != null && te.checked == tg.toggleOn) {
+                                    ledger.markCompleted(tg, "\""
+                                        + clip(teLabel) + "\" switch "
+                                        + (te.checked ? "ON" : "OFF")
+                                        + " verified in accessibility tree");
+                                    log("🧾 Ledger: subgoal done — "
+                                        + clip(tg.text) + ". "
+                                        + ledger.statusLine());
+                                    history.add("LEDGER: subgoal \""
+                                        + clip(tg.text) + "\" COMPLETED and "
+                                        + "verified. Never repeat it; next subgoal.");
+                                }
+                            }
                             log("✓ " + result);
                             if (voiceOn && voice != null && !reason.isEmpty())
                                 voice.speakStatus(reason);
@@ -1854,7 +2440,12 @@ public class AgentService extends Service implements VoiceController.Host {
                     }
                 }
                 if (!stepFailed) recordStep(stepLabel, "done");
-                sleep(150);
+                log("⏱ Step " + step + " timing: screen read " + treeMs
+                    + "ms · prompt " + prompt.length() + " chars · AI reply "
+                    + llmMs + "ms · action+verify "
+                    + Math.max(0, System.currentTimeMillis() - stepT0 - treeMs - llmMs)
+                    + "ms · " + ledger.statusLine());
+                sleep(60);
             }
             log("⏹ Step limit (" + stepLimit + ") reached — the task did not complete. "
                 + "You can raise the limit in Settings or set it to 0 (unlimited).");
@@ -2006,7 +2597,7 @@ public class AgentService extends Service implements VoiceController.Host {
 
     private boolean isKnownAction(String action) {
         switch (action) {
-            case "click": case "tap": case "long_click": case "type": case "type_keyboard":
+            case "click": case "tap": case "long_click": case "adjust": case "type": case "type_keyboard":
             case "ime_action": case "key_event": case "clear_text": case "swipe": case "scroll":
             case "scroll_down": case "scroll_up": case "scroll_left": case "scroll_right":
             case "back": case "home": case "recents": case "notifications":
@@ -2049,7 +2640,9 @@ public class AgentService extends Service implements VoiceController.Host {
                 if (bestD > maxDist) best = null;
             }
             if (best != null) {
-                log("🎯 Snapped tap to \"" + clip(best.label()) + "\" exact centre "
+                String snapLab = friendlyLabel(best.label());
+                log("🎯 Snapped tap to \"" + clip(snapLab.isEmpty()
+                    ? "item" : snapLab) + "\" exact centre "
                     + best.bounds.centerX() + "," + best.bounds.centerY());
                 return new float[]{best.bounds.centerX(), best.bounds.centerY()};
             }
@@ -2186,24 +2779,79 @@ public class AgentService extends Service implements VoiceController.Host {
         } catch (Exception e) { return null; }
     }
 
+    /** v3.36: Downloads screen already holding the requested .apk.
+     *  Returns VERIFIED... for download-only tasks, SUSPECT... when
+     *  install/open may still remain or the filename match is loose. */
+    private String downloadsApkEvidence(String task, PhoneAccessService access,
+                                        String fg) {
+        try {
+            if (!isInstallTask(task)) return null;
+            String t = task == null ? "" : task.toLowerCase(Locale.US);
+            boolean installExplicit = t.contains("install")
+                || t.contains("ইনস্টল") || t.contains("setup kor")
+                || t.contains("open kor") || t.contains("chalao");
+            boolean downloadsScreen = false, justNow = false;
+            String apkName = "";
+            for (PhoneAccessService.Element e : access.elements()) {
+                String l = e.label().trim();
+                String low = l.toLowerCase(Locale.US);
+                if (low.equals("downloads") || low.contains("download history")
+                        || (fg != null && fg.toLowerCase(Locale.US).contains("download")))
+                    downloadsScreen = true;
+                if (low.equals("just now")) justNow = true;
+                if (low.contains(".apk") && apkName.isEmpty()) apkName = l;
+            }
+            if (!downloadsScreen || apkName.isEmpty()) return null;
+            String normFile = apkName.toLowerCase(Locale.US)
+                .replaceAll("[^a-z0-9]", "");
+            List<String> words = requestedNameWords(task);
+            boolean matched = words.isEmpty();
+            for (String w : words) {
+                String nw = w.replaceAll("[^a-z0-9]", "");
+                if (nw.length() >= 3 && normFile.contains(nw)) matched = true;
+            }
+            String evidence = "Downloads e file ta ache: " + clip(apkName)
+                + (justNow ? " (Just now)" : "") + ".";
+            if (matched && !installExplicit)
+                return "VERIFIED Download complete — " + evidence;
+            if (matched)
+                return "SUSPECT " + evidence
+                    + " Download hoye geche mone hocche; install/open baki thakle No dao.";
+            return "SUSPECT " + evidence
+                + " Eta ki tomar chaowa file? Complete hole Yes dao.";
+        } catch (Exception ignored) { return null; }
+    }
+
     private String deterministicComplete(String task, PhoneAccessService access,
                                          String fg) {
         try {
+            // v3.38: never auto-complete while a toggle subgoal is
+            // still unverified — a song already playing must not skip
+            // the Accessibility-player step.
+            TaskLedger lg = currentLedger;
+            if (lg != null && lg.hasPendingToggle()) return null;
+            // Title words come from the ACTIVE subgoal, not the whole
+            // combined task (accessibility/player/tarpor words never
+            // appear in a song title, so the old check never fired
+            // for combined tasks and completion fell to the judge).
+            String titleTask = task;
+            if (lg != null && lg.size() >= 2 && lg.active() != null)
+                titleTask = lg.active().text;
             if (isYouTube(fg) && isPlayTask(task) && !hasExtraPlayRequirements(task)
                     && youtubePlaying(access)
                     && !hasEditableField(access)
-                    && youtubeTitleMatches(task, access)
+                    && youtubeTitleMatches(titleTask, access)
                     && !"preroll".equals(youtubeAdState(access))
                     && !"skip".equals(youtubeAdState(access))) {
                 String t1 = youtubeTimeLabel(access);
-                sleep(1200);
+                sleep(t1.isEmpty() ? 250 : 800);
                 access.snapshot();
                 String t2 = youtubeTimeLabel(access);
                 boolean advancing = !t1.isEmpty() && !t2.isEmpty() && !t1.equals(t2);
                 // Complete only on real proof: time advancing, or a
                 // visible pause icon with no frozen time label. A seek
                 // bar alone (paused) or empty labels prove nothing.
-                if (youtubeTitleMatches(task, access)
+                if (youtubeTitleMatches(titleTask, access)
                         && (advancing || (youtubePauseVisible(access)
                             && (t1.isEmpty() || t2.isEmpty()))))
                     return "The requested video/song is playing (playback verified"
@@ -2223,12 +2871,21 @@ public class AgentService extends Service implements VoiceController.Host {
     /** v3.33: user explicitly demanded accessibility-only (no
      *  screenshots / no coordinates) — enforce it in code, not prompt. */
     static boolean accessibilityOnly(String task) {
-        String t = task == null ? "" : task.toLowerCase(Locale.US);
-        return t.contains("exclusively using") && t.contains("accessibility")
-            || t.contains("do not use screenshots") || t.contains("don't use screenshots")
-            || t.contains("no screenshots") || t.contains("screenshot nio na")
-            || t.contains("screenshot niba na") || t.contains("shudhu accessibility")
-            || t.contains("only accessibility") || t.contains("accessibility diyei");
+        // v3.34: natural phrasings were missed ("accessibility only",
+        // "accessibility-only", "no screenshot", "without screenshots",
+        // "no coordinate clicks") so enforcement never switched on.
+        String t = task == null ? "" : task.toLowerCase(Locale.US).replace('-', ' ');
+        return t.contains("accessibility only") || t.contains("only accessibility")
+            || t.contains("exclusively") && t.contains("accessibility")
+            || t.contains("using accessibility only")
+            || t.contains("do not use screenshot") || t.contains("don't use screenshot")
+            || t.contains("do not take screenshot") || t.contains("don't take screenshot")
+            || t.contains("no screenshot") || t.contains("without screenshot")
+            || t.contains("screenshot chara") || t.contains("screenshot nio na")
+            || t.contains("screenshot niba na") || t.contains("screenshot nioNa".toLowerCase(Locale.US))
+            || t.contains("shudhu accessibility") || t.contains("accessibility diyei")
+            || t.contains("no coordinate") || t.contains("without coordinate")
+            || t.contains("coordinate click chara") || t.contains("coordinate tap chara");
     }
     /** Tasks whose end state is genuinely visual (game/video) — a
      *  screenshot judge is justified there, and only there / sparse. */
@@ -2243,6 +2900,44 @@ public class AgentService extends Service implements VoiceController.Host {
      *  returns null for complex tasks that deserve an LLM plan. */
     private String[] localPlan(String task) {
         String t = task == null ? "" : task.toLowerCase(Locale.US);
+        // v3.34: the task's own numbered steps outrank generic
+        // YouTube/install plans (a numbered task mentioning YouTube
+        // used to get the generic play plan instead of its own steps).
+        {
+            StringBuilder steps = new StringBuilder();
+            if (task != null) for (String line : task.split("\n")) {
+                String ln = line.trim();
+                if (ln.matches("^\\d+[.)]\\s+.+") && steps.length() < 900)
+                    steps.append(ln).append("\n");
+            }
+            if (steps.length() > 0)
+                return new String[]{steps.toString().trim()
+                    + "\nVerify each step from the accessibility elements"
+                    + " before the next; report which steps completed/failed.",
+                    "Every numbered step visibly applied on screen"
+                    + " (checked from accessibility elements, not assumed)"};
+        }
+        // v3.38: a multi-part task ("Accessibility player on koro,
+        // tarpor gaan play koro") must keep ALL its subgoals in the
+        // plan — the generic YouTube play plan below erased the
+        // toggle subgoal and sent the agent straight to the song.
+        {
+            TaskLedger lg = TaskLedger.fromTask(task);
+            if (lg.size() >= 2) {
+                StringBuilder steps = new StringBuilder();
+                for (int i = 0; i < lg.size(); i++)
+                    steps.append(i + 1).append(". ")
+                        .append(lg.subgoals().get(i).text.trim()).append("\n");
+                steps.append("Do the subgoals IN ORDER; verify each from "
+                    + "the accessibility elements (switch checked/state, "
+                    + "playback) before the next; never repeat a "
+                    + "completed subgoal.");
+                return new String[]{steps.toString(),
+                    "Every subgoal visibly completed in order (toggle "
+                    + "state verified in elements; final subgoal end "
+                    + "state visible, e.g. song actually playing)"};
+            }
+        }
         boolean otherApp = t.contains("facebook") || t.contains("whatsapp")
             || t.contains("instagram") || t.contains("tiktok") || t.contains("gallery")
             || t.contains("messenger") || t.contains("telegram");
@@ -2350,8 +3045,14 @@ public class AgentService extends Service implements VoiceController.Host {
      *  Password screens are never screenshotted (text judge instead). */
     private String judgeComplete(LlmClient llm, String task, String doneCheck,
                                  PhoneAccessService access) {
+        return judgeComplete(llm, task, doneCheck, access, null);
+    }
+    private String judgeComplete(LlmClient llm, String task, String doneCheck,
+                                 PhoneAccessService access, String knownScreen) {
         try {
-            String screen = access.snapshot();
+            // v3.37: reuse the step snapshot when given (one less
+            // full tree traversal + serialization per judge call).
+            String screen = knownScreen != null ? knownScreen : access.snapshot();
             List<PhoneAccessService.Element> els = access.elements();
             boolean password = false;
             for (PhoneAccessService.Element e : els) if (e.password) password = true;
@@ -2364,18 +3065,25 @@ public class AgentService extends Service implements VoiceController.Host {
             for (PhoneAccessService.Element e : els)
                 if (e.clickable || e.editable) judgeClickable++;
             boolean judgeSparse = els.size() < 6 || judgeClickable == 0;
-            if (!password && !accessibilityOnly(task)
-                    && (judgeSparse || visualTask(task))) {
+            // v3.34: visualTask (any "youtube"/"video" task) used to force
+            // a judge screenshot even on a rich YouTube tree — exactly
+            // Walid's complaint. Rich tree = elements judge, always.
+            if (!password && !accessibilityOnly(task) && judgeSparse) {
                 setOverlayVisible(false); setCursorVisible(false);
                 shot = access.takeScreenshotJpeg(els);
                 setCursorVisible(true); setOverlayVisible(true);
-                if (shot != null) log("⚖️ Judge screenshot ("
-                    + (judgeSparse ? "sparse tree" : "visual task") + ").");
+                if (shot != null) log("⚖️ Judge screenshot (sparse tree).");
             } else {
                 log("⚖️ Judge from accessibility elements (no screenshot).");
             }
+            TaskLedger jlg = currentLedger;
             String prompt = "You are a strict completion JUDGE. You did NOT do the task; "
                 + "judge only visible evidence.\nTASK: " + task
+                + (jlg == null ? "" : "\n" + jlg.promptBlock()
+                    + "COMPLETED subgoals above are already proven by their "
+                    + "evidence — do not demand to see them again on this "
+                    + "screen; judge only whether the remaining subgoal(s) "
+                    + "are visibly done.\n")
                 + "\nDONE WHEN: " + (doneCheck == null || doneCheck.isEmpty()
                     ? "the requested end state is visibly achieved" : doneCheck)
                 + "\nFOREGROUND: " + access.foregroundPackage()
@@ -2390,6 +3098,8 @@ public class AgentService extends Service implements VoiceController.Host {
                 + "exact app. Message = the sent message visible in the chat.\n"
                 + "If evidence is ambiguous, partial, loading, or a different "
                 + "item/app/song than requested, verified=false.\n"
+                + "confidence = probability (0.0-1.0) that the WHOLE task is "
+                + "fully complete, NOT confidence in your verdict. "
                 + "Reply ONE JSON only: {\"verified\":true|false,"
                 + "\"confidence\":0.0-1.0,\"evidence\":\"what is visibly proving it\","
                 + "\"missing\":\"what is still missing\"}";
@@ -2404,12 +3114,31 @@ public class AgentService extends Service implements VoiceController.Host {
             log("⚖️ Judge: verified=" + verified + " confidence=" + conf
                 + (evidence.isEmpty() ? "" : " evidence: " + clip(evidence))
                 + (missing.isEmpty() ? "" : " missing: " + clip(missing)));
-            if (verified && conf >= 0.8)
+            lastJudgeVerified = verified;
+            lastJudgeConfidence = conf;
+            lastJudgeEvidence = evidence;
+            lastJudgeMissing = missing;
+            // v3.35: auto-stop ONLY on 100%-tier proof (judge >=0.95;
+            // deterministic proof is handled separately). Likely-done
+            // (verified, 0.55-0.95) returns SUSPECT -> the app asks the
+            // user Yes/No on screen instead of looping verify/back/scroll.
+            // v3.38: a pending toggle subgoal is deterministically
+            // verifiable and not yet verified — the whole task cannot
+            // be VERIFIED complete yet, whatever this screen shows.
+            if (verified && jlg != null && jlg.hasPendingToggle())
+                return "a toggle subgoal is still pending in the ledger "
+                    + "(" + jlg.statusLine() + ") — finish and verify it first";
+            if (verified && conf >= 0.95)
                 return "VERIFIED — " + (evidence.isEmpty() ? "end state visible" : evidence);
+            if (verified && conf >= 0.55)
+                return "SUSPECT — " + (evidence.isEmpty()
+                    ? "end state probably visible" : evidence)
+                    + " (confidence " + Math.round(conf * 100) + "%)";
             return missing.isEmpty() ? "the end state is not visibly proven yet"
                 : missing;
         } catch (Exception e) {
             log("⚖️ Judge unavailable (" + e.getMessage() + ").");
+            lastJudgeConfidence = -1;
             return null;
         }
     }
@@ -2438,8 +3167,10 @@ public class AgentService extends Service implements VoiceController.Host {
                 + "or different-name app. "
                 + "Reply ONE JSON only: {\"verified\":true|false,\"reason\":\"short\"}");
             JSONObject o = LlmClient.parseAction(raw);
+            // Fallback verdict carries no confidence: likely-done is
+            // SUSPECT (ask user), never 100%-tier auto-stop.
             return o.optBoolean("verified", false)
-                ? "VERIFIED — " + o.optString("reason", "")
+                ? "SUSPECT — " + o.optString("reason", "end state probably visible")
                 : o.optString("reason", "the end state is not visible");
         } catch (Exception e) {
             log("🔎 Could not verify (" + e.getMessage() + ") — accepting it as done.");
@@ -2449,9 +3180,16 @@ public class AgentService extends Service implements VoiceController.Host {
 
     private String completeVisionWithTimeout(LlmClient llm, String prompt, String b64)
             throws Exception {
+        // v3.34: fresh client per attempt with a hard deadline — the old
+        // shared client kept running past the timeout (model fallback x
+        // retries) in parallel with the retry, burning quota.
+        LlmClient call = new LlmClient(prefs);
+        call.setLogger(this::log);
+        call.setPreferredModel(llm.preferredModel());
+        call.setDeadlineMs(75000);
         ExecutorService ex = Executors.newSingleThreadExecutor();
         try {
-            Future<String> f = ex.submit(() -> llm.completeVision(SYSTEM_PROMPT, prompt, b64));
+            Future<String> f = ex.submit(() -> call.completeVision(SYSTEM_PROMPT, prompt, b64));
             return f.get(75, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             throw new Exception("⏱️ The vision reply is taking too long (75s).");
@@ -2466,9 +3204,13 @@ public class AgentService extends Service implements VoiceController.Host {
 
     /** One LLM step may take at most 60s (incl. retries/fallback). */
     private String completeWithTimeout(LlmClient llm, String prompt) throws Exception {
+        LlmClient call = new LlmClient(prefs);
+        call.setLogger(this::log);
+        call.setPreferredModel(llm.preferredModel());
+        call.setDeadlineMs(60000);
         ExecutorService ex = Executors.newSingleThreadExecutor();
         try {
-            Future<String> f = ex.submit(() -> llm.complete(SYSTEM_PROMPT, prompt));
+            Future<String> f = ex.submit(() -> call.complete(SYSTEM_PROMPT, prompt));
             return f.get(60, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
             throw new Exception("⏱️ The AI reply is taking too long (60s) — check your connection and try again.");
@@ -2482,7 +3224,7 @@ public class AgentService extends Service implements VoiceController.Host {
     }
 
     private boolean isExecutable(String action) {
-        return action.equals("click") || action.equals("tap") || action.equals("long_click") || action.equals("type")
+        return action.equals("click") || action.equals("tap") || action.equals("long_click") || action.equals("adjust") || action.equals("type")
             || action.equals("type_keyboard") || action.equals("ime_action") || action.equals("key_event")
             || action.equals("clear_text")
             || action.equals("open_app") || action.equals("swipe") || action.equals("scroll")
@@ -2503,6 +3245,7 @@ public class AgentService extends Service implements VoiceController.Host {
     }
 
     private String execute(PhoneAccessService access, String action, JSONObject a, int index, String text) {
+        boolean a11yOnly = accessibilityOnly(currentTask);
         // Hide our overlay during gestures: a tap under the floating panel
         // would hit the panel, not the app (a real cause of "clicks" that
         // never land, e.g. a Download button near the top of Chrome).
@@ -2516,12 +3259,25 @@ public class AgentService extends Service implements VoiceController.Host {
             cursorClickRipple(); // small tip press, seen before the tap lands
         try {
             switch (action) {
+                case "adjust": {
+                    String d = text == null ? "" : text.trim().toLowerCase(Locale.US);
+                    int dir = (d.contains("increase") || d.contains("up") || d.contains("+")
+                            || d.contains("barao") || d.contains("bariye")) ? 1
+                        : (d.contains("decrease") || d.contains("down") || d.contains("-")
+                            || d.contains("komao") || d.contains("komiye")) ? -1 : 0;
+                    if (dir == 0 || index < 0)
+                        return "FAILED adjust: need index=slider [index] and text=increase|decrease";
+                    return access.adjustIndex(index, dir);
+                }
                 case "click": {
                     if (index >= 0) {
-                        String m = access.clickIndexDetailed(index, false); // v3.32 hybrid: node ACTION_CLICK first; executeVerified gesture-taps if screen unchanged
+                        String m = access.clickIndexDetailed(index, false, a11yOnly); // v3.32 node first; v3.34 a11y-only = node only, slider never centre-clicked
+                        if ("slider".equals(m))
+                            return "FAILED click [" + index + "]: that is a slider — centre click would jump it to the middle. Use action=adjust index=" + index + " text=increase|decrease for exactly one level";
                         return "failed".equals(m) ? "FAILED click [" + index + "]"
                             : "clicked [" + index + "] via " + m;
                     }
+                    if (a11yOnly) return "FAILED click: accessibility-only task, no coordinate clicks — use an element [index]";
                     float[] sp = snapToElement(access, (float) a.optDouble("x"),
                         (float) a.optDouble("y"));
                     return access.tap(sp[0], sp[1], 50)
@@ -2529,6 +3285,7 @@ public class AgentService extends Service implements VoiceController.Host {
                         : "FAILED tap coords";
                 }
                 case "tap": {
+                    if (a11yOnly) return "FAILED tap: accessibility-only task, no coordinate clicks — use an element [index]";
                     float[] sp = snapToElement(access, (float) a.optDouble("x"),
                         (float) a.optDouble("y"));
                     return access.tap(sp[0], sp[1], 50)
@@ -2537,10 +3294,11 @@ public class AgentService extends Service implements VoiceController.Host {
                 }
                 case "long_click": {
                     if (index >= 0) {
-                        String m = access.longClickIndexDetailed(index, false); // v3.32 node first, gesture fallback in executeVerified
+                        String m = access.longClickIndexDetailed(index, false, a11yOnly); // v3.32 node first
                         return "failed".equals(m) ? "FAILED long_click [" + index + "]"
                             : "long-clicked [" + index + "] via " + m;
                     }
+                    if (a11yOnly) return "FAILED long_click: accessibility-only task, no coordinate clicks — use an element [index]";
                     return access.tap((float) a.optDouble("x"), (float) a.optDouble("y"), 650)
                         ? "long-tapped coords via gesture" : "FAILED long tap";
                 }
@@ -2554,7 +3312,7 @@ public class AgentService extends Service implements VoiceController.Host {
                     return access.clearText(index) ? "field cleared" : "FAILED clear_text (no editable field)";
                 case "ime_action": {
                     String kind = text.isEmpty() ? "search" : text.trim().toLowerCase(Locale.US);
-                    String m = access.imeAction(index, kind);
+                    String m = access.imeAction(index, kind, a11yOnly);
                     return "failed".equals(m)
                         ? "FAILED ime_action " + kind + " (the keyboard action key could not be pressed — "
                             + "try tapping a suggestion/result element instead)"
@@ -2564,7 +3322,7 @@ public class AgentService extends Service implements VoiceController.Host {
                     String key = text.isEmpty() ? "enter" : text.trim().toLowerCase(Locale.US);
                     if (key.equals("enter") || key.equals("search") || key.equals("go")
                             || key.equals("done") || key.equals("send") || key.equals("next")) {
-                        String m = access.imeAction(index, key);
+                        String m = access.imeAction(index, key, a11yOnly);
                         return "failed".equals(m) ? "FAILED key_event " + key
                             : "pressed keyboard " + key + " key via " + m;
                     }
@@ -2574,6 +3332,7 @@ public class AgentService extends Service implements VoiceController.Host {
                     return "FAILED key_event: unsupported key \"" + key + "\" (use enter/search/back)";
                 }
                 case "swipe": {
+                    if (a11yOnly) return "FAILED swipe: accessibility-only task — use scroll_down/scroll_up (node scroll)";
                     double sx = a.optDouble("x"), sy = a.optDouble("y");
                     double ex = a.optDouble("x2"), ey = a.optDouble("y2");
                     if ((sx == 0 && sy == 0 && ex == 0 && ey == 0) && !text.trim().isEmpty())
@@ -2584,25 +3343,25 @@ public class AgentService extends Service implements VoiceController.Host {
                         ? "swiped" : "FAILED swipe";
                 }
                 case "scroll_down":
-                    return access.scrollDown()
+                    return access.scrollContent("down", 1f, a11yOnly)
                         ? "scrolled down (finger swiped up, content below revealed)"
                         : "FAILED scroll_down";
                 case "scroll_up":
-                    return access.scrollUp()
+                    return access.scrollContent("up", 1f, a11yOnly)
                         ? "scrolled up (finger swiped down from mid-screen, content above revealed)"
                         : "FAILED scroll_up";
                 case "scroll_left":
-                    return access.scrollLeft()
+                    return access.scrollContent("left", 1f, a11yOnly)
                         ? "scrolled left (finger swiped right, content/tab/picture left revealed)"
                         : "FAILED scroll_left";
                 case "scroll_right":
-                    return access.scrollRight()
+                    return access.scrollContent("right", 1f, a11yOnly)
                         ? "scrolled right (finger swiped left, next content/tab/picture revealed)"
                         : "FAILED scroll_right";
                 case "scroll": {
                     String dir = PhoneAccessService.normalizeContentDirection(
                         text.isEmpty() ? "down" : text);
-                    return access.scrollContent(dir)
+                    return access.scrollContent(dir, 1f, a11yOnly)
                         ? "scrolled " + dir + " (content direction)"
                         : "FAILED scroll " + dir;
                 }
@@ -2729,6 +3488,8 @@ public class AgentService extends Service implements VoiceController.Host {
                                    String beforePkg, String targetLabel, String reason,
                                    int boundsCx, int boundsCy) {
         boolean downloadish = isDownloadish(targetLabel + " " + reason + " " + text);
+        String friendlyTarget = friendlyLabel(targetLabel);
+        if (friendlyTarget.isEmpty()) friendlyTarget = "item";
         String result = execute(access, action, a, index, text);
         if (result.startsWith("FAILED")) return result;
         boolean installish = (targetLabel + " " + reason).toLowerCase(Locale.US)
@@ -2736,10 +3497,10 @@ public class AgentService extends Service implements VoiceController.Host {
         // v3.25: poll for the change instead of a fixed 1s sleep —
         // most taps land in ~250ms, so steps finish sooner.
         String after = beforeScreen; String afterPkg = beforePkg;
-        long waitMs = installish ? 1800 : downloadish ? 4000 : 1000;
+        long waitMs = installish ? 1800 : downloadish ? 4000 : 700;
         long deadline = System.currentTimeMillis() + waitMs;
         while (true) {
-            sleep(250);
+            sleep(120);
             after = access.snapshot();
             afterPkg = access.foregroundPackage();
             if (after.hashCode() != beforeScreen.hashCode()
@@ -2758,7 +3519,7 @@ public class AgentService extends Service implements VoiceController.Host {
                 + "the finger pulled DOWN from the top. To see content below use "
                 + "action=scroll_down (finger swipes UP); do NOT repeat a downward pull.";
         if (changed) return result + " — screen changed ✓";
-        if (scrollLike && !action.equals("swipe")) {
+        if (scrollLike && !action.equals("swipe") && !accessibilityOnly(currentTask)) {
             // v3.0: scroll did not move — one longer swipe, then verify again.
             String dir = action.startsWith("scroll_") ? action.substring(7)
                 : PhoneAccessService.normalizeContentDirection(text.isEmpty() ? "down" : text);
@@ -2782,7 +3543,8 @@ public class AgentService extends Service implements VoiceController.Host {
 
         boolean clickLike = action.equals("click") || action.equals("long_click")
             || action.equals("tap");
-        if (clickLike && index >= 0 && result.contains("via node")) {
+        if (clickLike && index >= 0 && result.contains("via node")
+                && !accessibilityOnly(currentTask)) {
             // Node said yes, nothing happened: real finger tap at bounds centre.
             log("ℹ️ The node click did not change the screen — trying a gesture tap at the bounds centre…");
             setOverlayVisible(false);
@@ -2799,8 +3561,16 @@ public class AgentService extends Service implements VoiceController.Host {
                 setOverlayVisible(true);
             }
             if (!"failed".equals(m)) {
-                sleep(installish ? 1800 : downloadish ? 4000 : 1200);
-                String after2 = access.snapshot();
+                // v3.37: poll for the change instead of a fixed sleep.
+                long dl2 = System.currentTimeMillis()
+                    + (installish ? 1800 : downloadish ? 4000 : 900);
+                String after2 = beforeScreen;
+                while (true) {
+                    sleep(120);
+                    after2 = access.snapshot();
+                    if (after2.hashCode() != beforeScreen.hashCode()
+                            || System.currentTimeMillis() >= dl2) break;
+                }
                 String pkg2 = access.foregroundPackage();
                 if (after2.hashCode() != beforeScreen.hashCode()
                         || (pkg2 != null && !pkg2.equals(beforePkg))
@@ -2810,19 +3580,19 @@ public class AgentService extends Service implements VoiceController.Host {
                         + (installish && playStoreInstalling(after2)
                             ? " Installing/Open is visible." : "");
             }
-            return "FAILED " + action + " [" + index + "] \"" + clip(targetLabel)
+            return "FAILED " + action + " [" + index + "] \"" + clip(friendlyTarget)
                 + "\": node click AND gesture tap both left the screen unchanged. "
                 + "Do NOT repeat this click; try tap with different coordinates, "
                 + "a different element, scroll, back"
                 + (downloadish ? ", or notifications to check download progress" : "") + ".";
         }
-        if (clickLike || scrollLike
+        if (clickLike || scrollLike || action.equals("adjust")
                 || action.equals("open_app") || action.equals("back")
                 || action.equals("home") || action.equals("type")
                 || action.equals("type_keyboard") || action.equals("ime_action")
                 || action.equals("key_event")) {
             return "FAILED " + action + (index >= 0 ? " [" + index + "]" : "")
-                + " \"" + clip(targetLabel) + "\": screen unchanged after the action. "
+                + " \"" + clip(friendlyTarget) + "\": screen unchanged after the action. "
                 + "Do NOT repeat it identically; try tap coordinates, a different "
                 + "element, scroll or back"
                 + (downloadish ? ", or notifications to check download progress" : "") + ".";
@@ -2989,8 +3759,19 @@ public class AgentService extends Service implements VoiceController.Host {
 
     /** Short live action words for the pill beside the orb:
      *  "Opening YouTube…", "Tapping Search…", "Typing Alfaz…", "Waiting…" */
+    /** v3.36: strip raw Android class names from user-facing text. */
+    private static String friendlyLabel(String s) {
+        if (s == null) return "";
+        String out = s.trim()
+            .replaceAll("(?i)android\\.(view|widget|app|content)\\.[A-Za-z0-9_.$]+", "item")
+            .replaceAll("(?i)\\b[A-Za-z]+(\\.[A-Za-z]+){2,}\\b", "item");
+        return out.equalsIgnoreCase("item") ? "" : out;
+    }
+
     private String actionSummary(String action, String text, String app,
                                  String target, String reason) {
+        target = friendlyLabel(target);
+        reason = friendlyLabel(reason);
         String a = action == null ? "" : action.toLowerCase(Locale.US);
         String obj = "";
         switch (a) {
@@ -3309,7 +4090,8 @@ public class AgentService extends Service implements VoiceController.Host {
         });
     }
 
-    private void updateOverlay(String status) {
+    private void updateOverlay(String statusIn) {
+        final String status = friendlyLabel(statusIn);
         if (hardStopped) return;
         overlaySummaryText = shortSummary(status);
         main.post(() -> {
@@ -3343,6 +4125,135 @@ public class AgentService extends Service implements VoiceController.Host {
     private void removeDialog() {
         try { if (wm != null && dialogView != null) wm.removeView(dialogView); } catch (Exception ignored) {}
         dialogView = null;
+    }
+
+    /** v3.35 completion approval (Walid's solution to the verify loop):
+     *  when the work looks complete but is NOT 100% proven, pause and ask
+     *  the user on screen instead of looping back/scroll/checking.
+     *  Returns 1 = Yes finish now, 0 = No continue the task,
+     *  -1 = no answer in time / cannot show / stopped (caller stops the
+     *  task WITHOUT marking it verified, so the loop can never resume).
+     *  Countdown is 10s (3s is too short to read + tap); buttons work
+     *  immediately, voice yes/no also works when voice mode is on. */
+    private int askCompletionApproval(String evidence, double confidence) {
+        if (hardStopped || stopRequested) return -1;
+        boolean canOverlay = Settings.canDrawOverlays(this);
+        if (!canOverlay && !voiceOn) {
+            log("⚠️ Completion approval could not be shown (no overlay "
+                + "permission) — stopping instead of looping.");
+            return -1;
+        }
+        final int seconds = 10;
+        String confTxt = confidence >= 0
+            ? " (~" + Math.round(confidence * 100) + "% sure)" : "";
+        String body = "Kaj ta mone hocche complete hoye geche" + confTxt
+            + ", kintu 100% sure na.\n\n"
+            + (evidence == null ? "" : clip(evidence) + "\n\n")
+            + "Shesh korbo?\nYes = ekhanei stop · No = kaj continue koro";
+        log("❓ Completion approval: " + clip(evidence) + confTxt);
+        updateOverlay("❓ Kaj shesh korbo? Yes / No");
+        final CountDownLatch latch = new CountDownLatch(1);
+        final int[] result = {-1};
+        final boolean[] answered = {false};
+        if (voiceOn && voice != null) {
+            voice.setPending(VoiceController.PENDING_CONFIRM, answer -> {
+                if ("yes".equals(answer)) result[0] = 1;
+                else if ("no".equals(answer)) result[0] = 0;
+                else return;
+                answered[0] = true;
+                log("🎙 Voice answer: " + answer);
+                main.post(this::removeDialog);
+                latch.countDown();
+            });
+            voice().speakConfirm("Kaj ta mone hocche complete. Shesh korbo? "
+                + "Say yes or no.");
+        }
+        if (canOverlay) main.post(() -> {
+            try {
+                removeDialog();
+                wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.VERTICAL);
+                android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                        new int[]{Color.parseColor("#262626"),
+                            Color.parseColor("#0A0A0A")});
+                bg.setCornerRadius(Ui.dp(this, 18));
+                bg.setStroke(Ui.dp(this, 1), Color.argb(90, 255, 255, 255));
+                card.setBackground(bg);
+                int pad = Ui.dp(this, 18);
+                card.setPadding(pad, pad, pad, pad);
+                card.addView(Ui.text(this, "✅ Kaj ta ki shesh korbo?",
+                    19, Ui.TEXT, true));
+                TextView b = Ui.text(this, body, 15, Ui.MUTED, false);
+                LinearLayout.LayoutParams blp =
+                    new LinearLayout.LayoutParams(-1, -2);
+                blp.setMargins(0, Ui.dp(this, 10), 0, Ui.dp(this, 6));
+                card.addView(b, blp);
+                TextView count = Ui.text(this,
+                    "⏳ " + seconds + "s — answer na dile loop bondho korte "
+                    + "task stop hobe (verified bola hobe na)",
+                    13, Ui.OK, true);
+                card.addView(count);
+                // Live countdown label; worker thread enforces deadline.
+                for (int i = 1; i <= seconds; i++) {
+                    final int left = seconds - i;
+                    main.postDelayed(() -> {
+                        if (!answered[0] && dialogView == card)
+                            count.setText(left > 0
+                                ? "⏳ " + left + "s — answer na dile loop "
+                                    + "bondho korte task stop hobe "
+                                    + "(verified bola hobe na)"
+                                : "⏳ Time shesh — task stop hocche");
+                    }, i * 1000L);
+                }
+                Button yes = Ui.button(this, "Yes — shesh koro", true);
+                Button no = Ui.button(this, "No — continue koro", false);
+                yes.setOnClickListener(v -> {
+                    result[0] = 1; answered[0] = true;
+                    if (voice != null) voice.clearPending();
+                    removeDialog(); latch.countDown();
+                });
+                no.setOnClickListener(v -> {
+                    result[0] = 0; answered[0] = true;
+                    if (voice != null) voice.clearPending();
+                    removeDialog(); latch.countDown();
+                });
+                card.addView(yes);
+                card.addView(no);
+                dialogView = card;
+                WindowManager.LayoutParams lp = overlayParams(Gravity.CENTER, 0);
+                lp.width = (int) (getResources().getDisplayMetrics()
+                    .widthPixels * 0.88);
+                lp.flags = 0; // focusable so buttons reliably receive taps
+                wm.addView(card, lp);
+            } catch (Exception e) {
+                log("⚠️ Completion approval overlay error: " + e.getMessage());
+                if (!voiceOn) latch.countDown();
+            }
+        });
+        try {
+            long deadline = System.currentTimeMillis() + seconds * 1000L;
+            while (System.currentTimeMillis() < deadline) {
+                if (latch.await(200, TimeUnit.MILLISECONDS)) break;
+                if (stopRequested || hardStopped) {
+                    if (voice != null) voice.clearPending();
+                    main.post(this::removeDialog);
+                    return -1;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (voice != null) voice.clearPending();
+            main.post(this::removeDialog);
+            return -1;
+        }
+        if (voice != null) voice.clearPending();
+        main.post(this::removeDialog);
+        if (!answered[0])
+            log("⏳ Completion approval: no answer in " + seconds + "s.");
+        return answered[0] ? result[0] : -1;
     }
 
     /** Blocking confirmation / question overlay. Returns true = approve/continue.
@@ -3721,7 +4632,7 @@ public class AgentService extends Service implements VoiceController.Host {
         y = Math.max(2, Math.min(screenH - 2, y));
         float fromX = cursorX, fromY = cursorY;
         double dist = Math.hypot(x - fromX, y - fromY);
-        long dur = dist < 8 ? 40 : Math.min(300, Math.max(120, (long) (dist * 0.28)));
+        long dur = dist < 8 ? 30 : Math.min(180, Math.max(80, (long) (dist * 0.18))); // v3.37 faster glide
         final float tx = x, ty = y;
         final CountDownLatch done = new CountDownLatch(1);
         main.post(() -> {
@@ -3753,10 +4664,11 @@ public class AgentService extends Service implements VoiceController.Host {
         try { done.await(dur + 900, TimeUnit.MILLISECONDS); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         if (confirmHover) {
-            if (label != null && !label.isEmpty())
-                log("• Mouse reached the target: \"" + clip(label)
+            String friendly = friendlyLabel(label);
+            if (!friendly.isEmpty())
+                log("• Mouse reached the target: \"" + clip(friendly)
                     + "\" — confirming, then clicking.");
-            sleep(50); // brief hover-confirm, then a short click (no hold)
+            sleep(25); // brief hover-confirm, then a short click (no hold)
         }
     }
 
@@ -4293,7 +5205,173 @@ public class AgentService extends Service implements VoiceController.Host {
     }
 
     /** Per-step app-specific thinking hint injected into the LLM prompt. */
-    private String contextHint(String task, String fg, PhoneAccessService access) {
+    /**
+     * v3.38 audit fix: label for ledger matching. A settings switch
+     * widget usually carries NO text/content-description of its own —
+     * "Accessibility player" is a separate TextView in the same row —
+     * so displayLabel() was "item" and the ledger's already-ON fast
+     * path, post-action evidence and repeat guard never matched the
+     * real YouTube switch. When the element is unnamed, join the
+     * named elements inside its row (smallest ancestor wider than the
+     * element and at most ~4x its height; fallback: a vertical band
+     * around the element). Named elements keep their own label.
+     */
+    /** Named labels inside this element's row (title, summary...),
+     *  top-to-bottom. For a named element, just its own label. */
+    private List<String> rowCandidateLabels(PhoneAccessService access,
+                               PhoneAccessService.Element e) {
+        List<String> out = new ArrayList<>();
+        if (e == null) return out;
+        if (!e.unnamed()) { out.add(e.displayLabel()); return out; }
+        Rect row = rowBounds(e);
+        List<PhoneAccessService.Element> cands = new ArrayList<>();
+        for (PhoneAccessService.Element o : access.elements()) {
+            if (o == e || o.unnamed() || o.password) continue;
+            int cx = o.bounds.centerX(), cy = o.bounds.centerY();
+            if (cx >= row.left && cx <= row.right
+                    && cy >= row.top && cy <= row.bottom)
+                cands.add(o);
+        }
+        cands.sort((x, y) -> x.bounds.top != y.bounds.top
+            ? Integer.compare(x.bounds.top, y.bounds.top)
+            : Integer.compare(x.bounds.left, y.bounds.left));
+        for (PhoneAccessService.Element o : cands) {
+            String lab = o.displayLabel();
+            if (!lab.equals("item") && !out.contains(lab)) out.add(lab);
+        }
+        return out;
+    }
+
+    private String ledgerLabel(PhoneAccessService access,
+                               PhoneAccessService.Element e) {
+        if (e == null) return "";
+        if (!e.unnamed()) return e.displayLabel();
+        StringBuilder sb = new StringBuilder();
+        for (String lab : rowCandidateLabels(access, e)) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(lab);
+            if (sb.length() > 160) break;
+        }
+        return sb.length() == 0 ? e.displayLabel() : sb.toString();
+    }
+
+    /** v3.39: either label contains the other (case-insensitive). */
+    private static boolean labelContainsEither(String a, String b) {
+        if (a == null || b == null) return false;
+        String x = a.trim().toLowerCase(Locale.US);
+        String y = b.trim().toLowerCase(Locale.US);
+        return !x.isEmpty() && !y.isEmpty()
+            && (x.contains(y) || y.contains(x));
+    }
+
+    /** v3.39: is this element the switch/row of a ledger toggle
+     *  subgoal (pending or completed)? Such taps are owned by the
+     *  ledger guards, not the unnamed-tap loop guard. */
+    private boolean isLedgerToggleTarget(PhoneAccessService access,
+            PhoneAccessService.Element e, TaskLedger ledger) {
+        if (e == null || ledger == null) return false;
+        List<String> labs = rowCandidateLabels(access, e);
+        labs.add(ledgerLabel(access, e));
+        for (TaskLedger.Subgoal sg : ledger.subgoals()) {
+            if (!sg.isToggle()) continue;
+            for (String lab : labs)
+                if (TaskLedger.labelMatches(sg, lab)) return true;
+        }
+        return false;
+    }
+
+    /** v3.39: element a coordinate tap would actually land on —
+     *  smallest clickable/checkable containing the point, else the
+     *  nearest one within snap distance (mirrors snapToElement),
+     *  else a named element containing the point (nav-row title). */
+    private PhoneAccessService.Element elementAtPoint(
+            PhoneAccessService access, int x, int y) {
+        if (x <= 0 || y <= 0) return null;
+        PhoneAccessService.Element best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (PhoneAccessService.Element e : access.elements()) {
+            if (!(e.clickable || e.editable || e.checkable)
+                    || !e.enabled) continue;
+            if (e.bounds.width() > access.screenWidth() * 0.85
+                    && e.bounds.height() > access.screenHeight() * 0.5)
+                continue;
+            if (!e.bounds.contains(x, y)) continue;
+            double d = Math.hypot(e.bounds.centerX() - x,
+                e.bounds.centerY() - y);
+            double score = d + Math.sqrt((double) e.bounds.width()
+                * e.bounds.height()) * 0.15
+                - (e.checkable ? 1000 : 0);
+            if (score < bestScore) { bestScore = score; best = e; }
+        }
+        if (best != null) return best;
+        double maxDist = Ui.dp(this, 56);
+        for (PhoneAccessService.Element e : access.elements()) {
+            if (!(e.clickable || e.editable || e.checkable)
+                    || !e.enabled) continue;
+            if (e.bounds.width() > access.screenWidth() * 0.85
+                    && e.bounds.height() > access.screenHeight() * 0.5)
+                continue;
+            double d = Math.hypot(e.bounds.centerX() - x,
+                e.bounds.centerY() - y);
+            if (d < bestScore) { bestScore = d; best = e; }
+        }
+        if (best != null && bestScore <= maxDist) return best;
+        for (PhoneAccessService.Element e : access.elements())
+            if (!e.unnamed() && e.bounds.contains(x, y)) return e;
+        return null;
+    }
+
+    /** Row bounds for an element: smallest ancestor node wider than
+     *  the element, height 1x-4x the element's, containing its centre.
+     *  Fallback: element bounds expanded vertically by half height. */
+    private Rect rowBounds(PhoneAccessService.Element e) {
+        int h = Math.max(1, e.bounds.height());
+        try {
+            AccessibilityNodeInfo cur = e.node == null ? null
+                : e.node.getParent();
+            Rect best = null;
+            for (int i = 0; i < 6 && cur != null; i++) {
+                Rect r = new Rect();
+                cur.getBoundsInScreen(r);
+                if (r.width() > e.bounds.width()
+                        && r.height() >= h && r.height() <= h * 4
+                        && r.contains(e.bounds.centerX(),
+                            e.bounds.centerY())) {
+                    if (best == null || r.height() < best.height())
+                        best = new Rect(r);
+                }
+                cur = cur.getParent();
+            }
+            if (best != null) return best;
+        } catch (Exception ignored) {}
+        // v3.39: fallback band must span the full width — the old
+        // band kept the switch's own x-range, so the row title on
+        // the left was never inside it and ledgerLabel fell back
+        // to "item" whenever no ancestor row qualified.
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        return new Rect(0, e.bounds.top - h / 2,
+            sw, e.bounds.bottom + h / 2);
+    }
+
+    /** Checked state of the switch sharing this element's row, or
+     *  null when the row has no checkable element. Lets a row-text
+     *  click carry live switch evidence into the repeat guard. */
+    private Boolean rowSwitchChecked(PhoneAccessService access,
+                                     PhoneAccessService.Element e) {
+        if (e == null) return null;
+        Rect row = rowBounds(e);
+        for (PhoneAccessService.Element o : access.elements()) {
+            if (o == e || !o.checkable) continue;
+            int cx = o.bounds.centerX(), cy = o.bounds.centerY();
+            if (cx >= row.left && cx <= row.right
+                    && cy >= row.top && cy <= row.bottom)
+                return Boolean.valueOf(o.checked);
+        }
+        return null;
+    }
+
+    private String contextHint(String task, String fg, PhoneAccessService access,
+                               TaskLedger ledger) {
         if (isPlayStore(fg)) {
             List<String> words = requestedNameWords(task);
             StringBuilder sponsored = new StringBuilder();
@@ -4330,6 +5408,18 @@ public class AgentService extends Service implements VoiceController.Host {
                 + " Verify the app-page title again before Install.";
         }
         if (isYouTube(fg)) {
+            // v3.38: while a toggle subgoal is ACTIVE (Accessibility
+            // player ON), the generic "tap the video, task ends when
+            // playing" hint pushed the agent to the song step first.
+            TaskLedger.Subgoal actSg = ledger == null ? null : ledger.active();
+            if (actSg != null && actSg.isToggle())
+                return "YOUTUBE STATE: finish the ACTIVE ledger subgoal "
+                    + "first (\"" + clip(actSg.text) + "\") — go to YouTube "
+                    + "Settings > Accessibility and set that switch to the "
+                    + "wanted state; verify checked/unchecked in the "
+                    + "elements. Do NOT search or play a song yet, and if "
+                    + "the switch already shows the wanted state do NOT "
+                    + "click it again — go back and do the next subgoal.";
             String st = youtubeAdState(access);
             String adHint;
             if ("skip".equals(st))
@@ -4354,5 +5444,10 @@ public class AgentService extends Service implements VoiceController.Host {
         if (v == null) return "";
         v = v.replace('\n', ' ');
         return v.length() > 80 ? v.substring(0, 80) + "…" : v;
+    }
+    private static String clip(String v, int max) {
+        if (v == null) return "";
+        v = v.replace('\n', ' ');
+        return v.length() > max ? v.substring(0, max) + "…" : v;
     }
 }

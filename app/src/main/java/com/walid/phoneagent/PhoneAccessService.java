@@ -40,12 +40,27 @@ public class PhoneAccessService extends AccessibilityService {
         public String text = "", desc = "", cls = "", viewId = "";
         public Rect bounds = new Rect();
         public boolean clickable, editable, scrollable, checkable, checked, password, focused, enabled = true;
+        // v3.34: slider (SeekBar) state — without this the agent could
+        // not see the current font-size/brightness level at all and a
+        // centre click set the slider to its middle value.
+        public boolean slider;
+        public float rangeMin, rangeMax, rangeCurrent;
         public AccessibilityNodeInfo node; // valid until next snapshot; recycled by system later
 
         public String label() {
             if (!text.isEmpty()) return text;
             if (!desc.isEmpty()) return desc;
             return cls;
+        }
+        /** v3.36: user-facing label — never leak raw class names such
+         *  as android.view.View into the overlay/toast/log. */
+        public String displayLabel() {
+            if (!text.trim().isEmpty()) return text.trim();
+            if (!desc.trim().isEmpty()) return desc.trim();
+            return "item";
+        }
+        public boolean unnamed() {
+            return text.trim().isEmpty() && desc.trim().isEmpty();
         }
         String serialize() {
             StringBuilder s = new StringBuilder();
@@ -68,15 +83,21 @@ public class PhoneAccessService extends AccessibilityService {
             if (lowLabel.contains("sponsored") || lowLabel.startsWith("ad \u2022")
                     || lowLabel.startsWith("ad \u00b7"))
                 flags.add("SPONSORED-AD");
+            if (slider) flags.add("slider value=" + fmtNum(rangeCurrent)
+                + " range=" + fmtNum(rangeMin) + ".." + fmtNum(rangeMax)
+                + " use action=adjust text=increase|decrease, NEVER click its centre");
             if (!enabled) flags.add("disabled");
             if (!flags.isEmpty()) s.append(" (").append(join(flags)).append(')');
-            s.append(" @").append(bounds.centerX()).append(',').append(bounds.centerY())
-             .append(" [").append(bounds.width()).append('x').append(bounds.height()).append(']');
+            s.append(" @").append(bounds.centerX()).append(',').append(bounds.centerY());
             return s.toString();
+        }
+        private static String fmtNum(float v) {
+            return v == Math.round(v) ? String.valueOf(Math.round(v))
+                : String.valueOf(Math.round(v * 100f) / 100f);
         }
         private static String clip(String v) {
             v = v.replace('\n', ' ').trim();
-            return v.length() > 90 ? v.substring(0, 90) + "…" : v;
+            return v.length() > 60 ? v.substring(0, 60) + "…" : v; // v3.37 compact prompt
         }
         private static String shortClass(String c) {
             int i = c.lastIndexOf('.');
@@ -116,12 +137,19 @@ public class PhoneAccessService extends AccessibilityService {
         collect(root, 0);
         StringBuilder s = new StringBuilder();
         s.append("Foreground app package: ").append(pkg).append('\n');
-        s.append("Screen size: ").append(screenWidth()).append('x').append(screenHeight())
-         .append(" px. Element @x,y = exact bounds centre; bounds[l,t-r,b] given. ")
-         .append("Prefer click by [index]; coordinate tap only when no index fits.\n");
-        s.append("Elements (use the [index] to click/type):\n");
-        if (elements.isEmpty()) s.append("(no readable elements — screen may block accessibility)\n");
-        for (Element e : elements) s.append(e.serialize()).append('\n');
+        s.append("Screen ").append(screenWidth()).append('x').append(screenHeight())
+         .append(" @x,y=centre. Click by [index].\n");
+        if (elements.isEmpty()) s.append("(no readable elements)\n");
+        // v3.37 dedupe identical label+bounds lines (YouTube/Settings
+        // trees repeat rows); indices printed stay valid for elementAt.
+        java.util.Set<String> seenLines = new java.util.HashSet<>();
+        for (Element e : elements) {
+            String line = e.serialize();
+            String key = e.label() + "|" + e.bounds.centerX() + "," + e.bounds.centerY()
+                + "|" + e.checked;
+            if (!seenLines.add(key)) continue;
+            s.append(line).append('\n');
+        }
         Rect ime = imeWindowBounds();
         boolean focusedEditable = false;
         for (Element e : elements) if (e.editable && e.focused) focusedEditable = true;
@@ -138,13 +166,17 @@ public class PhoneAccessService extends AccessibilityService {
     }
 
     private void collect(AccessibilityNodeInfo node, int depth) {
-        if (node == null || elements.size() >= 110 || depth > 40) return;
+        if (node == null || elements.size() >= 90 || depth > 40) return; // v3.37 compact
         Rect r = new Rect();
         node.getBoundsInScreen(r);
         String text = node.getText() == null ? "" : node.getText().toString().trim();
         String desc = node.getContentDescription() == null ? "" : node.getContentDescription().toString().trim();
+        AccessibilityNodeInfo.RangeInfo range = null;
+        try { range = node.getRangeInfo(); } catch (Exception ignored) {}
+        String clsName = node.getClassName() == null ? "" : node.getClassName().toString();
         boolean interesting = !text.isEmpty() || !desc.isEmpty()
-            || node.isClickable() || node.isEditable() || node.isScrollable() || node.isCheckable();
+            || node.isClickable() || node.isEditable() || node.isScrollable() || node.isCheckable()
+            || range != null || clsName.contains("SeekBar");
         if (interesting && r.width() > 0 && r.height() > 0 && node.isVisibleToUser()) {
             Element e = new Element();
             e.index = elements.size();
@@ -160,6 +192,13 @@ public class PhoneAccessService extends AccessibilityService {
             e.password = node.isPassword();
             e.focused = node.isFocused();
             e.enabled = node.isEnabled();
+            if (range != null) {
+                e.slider = true;
+                e.rangeMin = range.getMin(); e.rangeMax = range.getMax();
+                e.rangeCurrent = range.getCurrent();
+            } else if (clsName.contains("SeekBar")) {
+                e.slider = true; // range unknown; adjust uses scroll actions
+            }
             e.node = AccessibilityNodeInfo.obtain(node);
             elements.add(e);
         }
@@ -395,8 +434,20 @@ public class PhoneAccessService extends AccessibilityService {
      * "failed". forceGesture skips the node action entirely.
      */
     public String clickIndexDetailed(int index, boolean forceGesture) {
+        return clickIndexDetailed(index, forceGesture, false);
+    }
+    /** nodeOnly (accessibility-only tasks): ACTION_CLICK only, never a
+     *  coordinate gesture fallback. Slider elements are never centre-
+     *  clicked (that jumps the value to the middle) — use adjust. */
+    public String clickIndexDetailed(int index, boolean forceGesture, boolean nodeOnly) {
         Element e = elementAt(index);
         if (e == null) return "failed";
+        if (e.slider) return "slider";
+        if (nodeOnly) {
+            AccessibilityNodeInfo fresh = findFresh(e);
+            if (fresh != null && tryClickNode(fresh)) return "node";
+            return tryClickNode(e.node) ? "node" : "failed";
+        }
         if (!forceGesture) {
             // The snapshot node may be stale by the time the LLM replied:
             // re-find a fresh node with the same label near the same place.
@@ -413,8 +464,20 @@ public class PhoneAccessService extends AccessibilityService {
     }
 
     public String longClickIndexDetailed(int index, boolean forceGesture) {
+        return longClickIndexDetailed(index, forceGesture, false);
+    }
+    public String longClickIndexDetailed(int index, boolean forceGesture, boolean nodeOnly) {
         Element e = elementAt(index);
         if (e == null) return "failed";
+        if (nodeOnly) {
+            AccessibilityNodeInfo cur = e.node;
+            for (int i = 0; i < 6 && cur != null; i++) {
+                if (cur.isLongClickable()
+                        && cur.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return "node";
+                cur = cur.getParent();
+            }
+            return "failed";
+        }
         if (!forceGesture) {
             AccessibilityNodeInfo cur = e.node;
             for (int i = 0; i < 6 && cur != null; i++) {
@@ -470,6 +533,60 @@ public class PhoneAccessService extends AccessibilityService {
             if (hit != null) return hit;
         }
         return null;
+    }
+
+    /** v3.34: move a slider exactly one level via accessibility.
+     *  Discrete ranges (font size steps etc.) use ACTION_SET_PROGRESS
+     *  current +/- 1; continuous ranges use the node's own scroll
+     *  increment, falling back to 1/20 of the range. Returns a result
+     *  string, or "FAILED ..." (incl. already at min/max). */
+    public String adjustIndex(int index, int direction) {
+        Element e = elementAt(index);
+        if (e == null) return "FAILED adjust: no element [" + index + "]";
+        AccessibilityNodeInfo node = findFresh(e);
+        if (node == null) node = e.node;
+        if (node == null) return "FAILED adjust: element node is gone";
+        AccessibilityNodeInfo.RangeInfo ri = null;
+        try { ri = node.getRangeInfo(); } catch (Exception ignored) {}
+        if (ri == null && e.slider) {
+            // Range unknown (custom SeekBar): native increment only.
+            int act = direction > 0 ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+            return node.performAction(act)
+                ? "adjusted slider [" + index + "] one level via accessibility scroll"
+                : "FAILED adjust: slider exposes no range/scroll action";
+        }
+        if (ri == null) return "FAILED adjust: element [" + index + "] is not a slider";
+        float min = ri.getMin(), max = ri.getMax(), cur = ri.getCurrent();
+        boolean discrete = (max - min) <= 30 && cur == Math.round(cur)
+            && min == Math.round(min) && max == Math.round(max);
+        float step = discrete ? 1f : Math.max((max - min) / 20f, 0.01f);
+        float target = Math.max(min, Math.min(max, cur + direction * step));
+        if (target == cur)
+            return "FAILED adjust: slider already at " + (direction > 0 ? "maximum" : "minimum")
+                + " (" + Element.fmtNum(cur) + " of " + Element.fmtNum(min)
+                + ".." + Element.fmtNum(max) + ") — do not adjust again";
+        if (discrete) {
+            Bundle args = new Bundle();
+            args.putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, target);
+            if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId(), args))
+                return "adjusted slider [" + index + "] exactly one level: "
+                    + Element.fmtNum(cur) + " -> " + Element.fmtNum(target)
+                    + " (range " + Element.fmtNum(min) + ".." + Element.fmtNum(max)
+                    + ") via accessibility set-progress";
+        }
+        int act = direction > 0 ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+        if (node.performAction(act))
+            return "adjusted slider [" + index + "] one level from "
+                + Element.fmtNum(cur) + " via accessibility scroll (range "
+                + Element.fmtNum(min) + ".." + Element.fmtNum(max) + ")";
+        Bundle args = new Bundle();
+        args.putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, target);
+        if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId(), args))
+            return "adjusted slider [" + index + "] " + Element.fmtNum(cur)
+                + " -> " + Element.fmtNum(target) + " via accessibility set-progress";
+        return "FAILED adjust: slider rejected set-progress and scroll actions";
     }
 
     public boolean longClickIndex(int index) {
@@ -578,7 +695,8 @@ public class PhoneAccessService extends AccessibilityService {
      * gesture tap on the keyboard window's bottom-right action-key area.
      * Returns "ime", "gesture", or "failed".
      */
-    public String imeAction(int index, String kind) {
+    public String imeAction(int index, String kind) { return imeAction(index, kind, false); }
+    public String imeAction(int index, String kind, boolean nodeOnly) {
         Element target = editableTarget(index);
         if (target != null) {
             AccessibilityNodeInfo n = target.node;
@@ -597,6 +715,7 @@ public class PhoneAccessService extends AccessibilityService {
                 }
             }
         }
+        if (nodeOnly) return "failed"; // no coordinate tap on the keyboard
         Rect ime = imeWindowBounds();
         if (ime != null) {
             // Gboard/MIUI keyboards: search/enter key sits bottom-right,
@@ -682,8 +801,22 @@ public class PhoneAccessService extends AccessibilityService {
 
     /** distanceScale >1 = longer swipe (retry when a scroll did not move). */
     public boolean scrollContent(String direction, float distanceScale) {
+        return scrollContent(direction, distanceScale, false);
+    }
+    /** nodeOnly: scrollable node's own action only, no swipe gesture. */
+    public boolean scrollContent(String direction, float distanceScale, boolean nodeOnly) {
         String dir = normalizeContentDirection(direction);
         boolean horizontal = "left".equals(dir) || "right".equals(dir);
+        if (nodeOnly) {
+            for (Element e : elements()) {
+                if (!e.scrollable) continue;
+                int action = ("down".equals(dir) || "right".equals(dir))
+                    ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                if (e.node.performAction(action)) return true;
+            }
+            return false;
+        }
         // Prefer a scrollable node's own action for vertical paging.
         // Horizontal (tabs/pictures) always uses a mid-screen gesture:
         // node FORWARD/BACKWARD is ambiguous for horizontal pagers.

@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.33 (versionCode 44) |
+| Version | 3.42 (versionCode 53) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
@@ -74,7 +74,7 @@ completion with visible evidence.
 <div align="center">
 
 <img src="docs/screenshots/drawer.jpg" width="300" alt="TapPilotX drawer with chat sessions, Deep Research, Scheduled, Flows and creator links" />
-<img src="docs/screenshots/ai-provider-settings.jpg" width="300" alt="AI Provider settings with Gemini, ChatGPT, Claude, Grok, DeepSeek, OpenRouter and Custom options" />
+<img src="docs/screenshots/ai-provider-settings.jpg" width="300" alt="AI Provider settings with Gemini, ChatGPT, Claude, Grok, Groq, DeepSeek, OpenRouter and Custom options" />
 
 <br />
 <sub>Drawer — sessions, Deep Research, Scheduled, Flows, Memory &nbsp;·&nbsp; AI Provider settings — bring your own key for any provider</sub>
@@ -122,6 +122,24 @@ completion with visible evidence.
   hangs the task, a failed Install tap falls through to the judge/LLM
   instead of looping, and exact-title matching rejects lookalikes
   (WhatsApp Business, PUBG NEW STATE, GitHub Copilot).
+- **Accessibility-maximum hybrid (v3.32–v3.34)** — real accessibility
+  element/node clicks are the main path; screenshots are taken only
+  when accessibility cannot see the screen (sparse/canvas/game), after
+  repeated failure, or for loop escape. Accessibility-only mode is
+  enforced end to end, sliders adjust exactly one level, and the
+  completion judge no longer screenshots rich screens.
+- **Task ledger / completed-step memory (v3.37–v3.39)** — multi-step
+  tasks are split into subgoals with done/active/pending state and
+  completion evidence, so finished steps are skipped instead of
+  repeated (no re-entering a settings page to re-toggle a switch that
+  is already ON).
+- **Faster steps (v3.37)** — slimmer prompts, one screen snapshot per
+  step, less frequent judge calls, and a per-step timing log.
+- **Completion without checking loops (v3.35–v3.36)** — 100%-confirmed
+  completion auto-stops; if it only looks complete, a brief on-screen
+  "Kaj ta ki shesh korbo?" Yes/No popup asks you instead of looping
+  back/scroll to re-check. A finished `.apk` in Downloads is recognised
+  as an end state, and raw Android class names are never shown.
 - **Autonomous recovery** — loop detection, failed-action feedback to
   the model, scroll-direction semantics, ad classification (a feed ad
   is scrolled past; only a real in-video pre-roll is skipped/waited
@@ -139,6 +157,7 @@ phone with Android Keystore. **No key is baked into the app.**
 | ChatGPT (OpenAI) | e.g. `gpt-4o-mini` |
 | Claude (Anthropic) | e.g. `claude-sonnet-4-5` |
 | Grok (xAI) | e.g. `grok-4` |
+| Groq | Free preset (v3.40+): `openai/gpt-oss-20b` default, `gpt-oss-120b`, multimodal `qwen/qwen3.8-27b` for screenshot fallback; round-robin models, minute-limit wait-and-retry, clean Test Key reply |
 | DeepSeek | e.g. `deepseek-chat` |
 | OpenRouter | Any model id on OpenRouter |
 | Custom | Any OpenAI-compatible endpoint (base URL usually ending in `/v1`) |
@@ -249,7 +268,7 @@ Key source files (all Java, `app/src/main/java/com/walid/phoneagent/`):
 
 ### 1. Install
 
-Download **`TapPilotX v3.26.apk`** from the
+Download **`TapPilotX v3.42.apk`** from the
 [latest release](../../releases/latest) and install it. Updating over
 an older TapPilotX/Phone Agent build keeps your API key and data
 (same package and signer).

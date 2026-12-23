@@ -27,8 +27,11 @@ public final class OfflineEngine {
                 boolean on = !has(t, "off", "bondho", "nibhao", "nivao");
                 return torch(ctx, on);
             }
-            // screenshot
-            if (has(t, "screenshot", "screen shot", "ss nao", "ss dao")) {
+            // screenshot (v3.34: negation — "screenshot nio na, accessibility
+            // diye YouTube kholo" used to TAKE a screenshot)
+            if (has(t, "screenshot", "screen shot", "ss nao", "ss dao")
+                    && !has(t, "nio na", "niba na", "nao na", "don't", "do not",
+                        "no screenshot", "without screenshot", "chara")) {
                 PhoneAccessService a = PhoneAccessService.instance;
                 if (a == null) return "Accessibility must be on to take a screenshot — "
                     + "connect Shizuku and try again.";

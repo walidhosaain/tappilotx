@@ -1104,10 +1104,20 @@ handleIntentExtras(intent);
     private static boolean looksLikePhoneTask(String text) {
         String w = " " + text.trim().toLowerCase(Locale.US) + " ";
         boolean numbered = numberedSteps(text) >= 2;
+        // v3.34: questions / how-to / scheduled requests must reach the
+        // LLM chat (which can answer or schedule) — deterministic intake
+        // was swallowing "How to enable dark mode in settings?" and
+        // "kal sokal 9 tay YouTube e gaan chalao" as immediate tasks.
         if (!numbered && (w.contains("kivabe") || w.contains("keno ")
                 || w.contains("ki hobe") || w.contains("how do i")
-                || w.contains("how can i") || w.contains("what is ")
-                || w.contains("explain")))
+                || w.contains("how can i") || w.contains("how to ")
+                || w.contains("what is ") || w.contains("explain")
+                || w.contains("parbo") || w.contains("uchit")
+                || w.trim().endsWith("?")
+                || w.contains(" tomorrow") || w.contains(" kal ")
+                || w.contains(" kalke") || w.contains("protidin")
+                || w.contains("every day") || w.contains(" daily")
+                || w.contains(" weekly") || w.contains("schedule")))
             return false;
         String[] actions = {"kholo", "khule", "open koro", "open karo", "chalao",
             "play koro", "search koro", "search dao", "download", "install",
@@ -1329,6 +1339,7 @@ handleIntentExtras(intent);
             java.util.List<String> taskList = null;
             try {
                 LlmClient llm = new LlmClient(prefs);
+                llm.setDeadlineMs(deep ? 120000 : 45000); // v3.34 real deadline
                 llm.setLogger(msg -> runOnUiThread(() -> appendLog(msg)));
                 llm.setPreferredModel(Agents.modelFor(text, deep));
                 String system =
@@ -1581,6 +1592,10 @@ handleIntentExtras(intent);
     }
     private void runConfirmedTask(String task) {
         if (!prefs.hasKey()) { toast("Add your API key in Settings first");
+            // v3.34: pending was already cleared by "start" — restore it
+            // so the task is not lost; after adding the key, "start" works.
+            pendingTask = task; pendingTasks = null;
+            persistPending(currentThread(true)); renderPendingTask();
             showScreen("settings", true); return; }
         JSONObject th = currentThread(true);
         appendChatReply(th, "Okay " + prefs.userName()
@@ -1598,6 +1613,9 @@ handleIntentExtras(intent);
     /** v3.7: run several tasks serially from the queue (with dependencies). */
     private void runConfirmedQueue(java.util.List<String> tasks) {
         if (!prefs.hasKey()) { toast("Add your API key in Settings first");
+            pendingTasks = tasks;
+            pendingTask = String.join(" + ", tasks);
+            persistPending(currentThread(true)); renderPendingTask();
             showScreen("settings", true); return; }
         JSONObject th = currentThread(true);
         StringBuilder sb = new StringBuilder("Okay " + prefs.userName()
@@ -2549,7 +2567,7 @@ handleIntentExtras(intent);
             + "tasks, deep research with sources, voice commands with the "
             + "\"Hey CCC\" wake word, and much more — with Porter, Shizuku or "
             + "plain Accessibility, whichever you prefer.\n\n"
-            + "Bring your own AI key: Gemini, ChatGPT, Claude, Grok, DeepSeek, "
+            + "Bring your own AI key: Gemini, ChatGPT, Claude, Grok, Groq, DeepSeek, "
             + "OpenRouter or any OpenAI-compatible provider. Keys stay encrypted "
             + "on your phone.\n\n"
             + "Safety: the agent can tap the wrong thing — keep confirmations "
@@ -2807,6 +2825,7 @@ handleIntentExtras(intent);
         switch (Prefs.normalizeProvider(provider)) {
             case "gemini": return "Paste your AIza\u2026 key";
             case "claude": return "Paste your sk-ant-\u2026 key";
+            case "groq": return "Paste your gsk_\u2026 key";
             case "openrouter": return "Paste your sk-or-\u2026 key";
             case "custom": return "Paste the endpoint API key";
             default: return "Paste your sk-\u2026 key";
@@ -2824,6 +2843,11 @@ handleIntentExtras(intent);
                     + "Key: console.anthropic.com \u2192 API keys.";
             case "grok":
                 return "xAI Grok. Key: console.x.ai \u2192 API keys.";
+            case "groq":
+                return "Free key, no card: console.groq.com \u2192 API Keys \u2192 "
+                    + "Create API Key. Fast model openai/gpt-oss-20b; free limit "
+                    + "10 request/min, 100/day per model. Screenshot check "
+                    + "automatically uses qwen/qwen3.8-27b.";
             case "deepseek":
                 return "DeepSeek. Key: platform.deepseek.com \u2192 API keys. "
                     + "Screenshot vision depends on the model; if it fails, the agent falls back to text.";
@@ -2841,6 +2865,7 @@ handleIntentExtras(intent);
             case "openai": return "https://platform.openai.com/api-keys";
             case "claude": return "https://console.anthropic.com/settings/keys";
             case "grok": return "https://console.x.ai/";
+            case "groq": return "https://console.groq.com/keys";
             case "deepseek": return "https://platform.deepseek.com/api_keys";
             case "openrouter": return "https://openrouter.ai/keys";
             default: return null;
@@ -2896,11 +2921,14 @@ handleIntentExtras(intent);
             modelHint.isEmpty() ? "Exact model id, e.g. llama-3.3-70b-versatile" : modelHint,
             prefs.providerModel(id), false, 1);
         providerFields.addView(providerModelField);
-        if ("gemini".equals(id)) {
+        if ("gemini".equals(id) || "groq".equals(id)) {
             LinearLayout modelRow = new LinearLayout(this);
             modelRow.setOrientation(LinearLayout.HORIZONTAL);
-            for (String model : Prefs.GEMINI_MODELS) {
-                Button mb = Ui.chip(this, model.replace("gemini-", ""));
+            for (String model : "groq".equals(id)
+                    ? Prefs.GROQ_MODELS : Prefs.GEMINI_MODELS) {
+                Button mb = Ui.chip(this, model.replace("gemini-", "")
+                    .replace("openai/gpt-oss-", "gpt-oss-")
+                    .replace("qwen/qwen3.8-27b", "qwen3.8-27b"));
                 mb.setSingleLine(true);
                 mb.setOnClickListener(v -> providerModelField.setText(model));
                 LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, -2, 1f);

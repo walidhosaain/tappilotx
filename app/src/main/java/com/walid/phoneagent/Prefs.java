@@ -24,9 +24,14 @@ public class Prefs {
     // exactly the gemini/openai entries of this scheme, so existing saved
     // keys and models carry over with no migration.
     public static final String[] PROVIDERS = {
-        "gemini", "openai", "claude", "grok", "deepseek", "openrouter", "custom"};
+        "gemini", "openai", "claude", "grok", "groq", "deepseek", "openrouter", "custom"};
     public static final String[] PROVIDER_LABELS = {
-        "Gemini", "ChatGPT", "Claude", "Grok", "DeepSeek", "OpenRouter", "Custom"};
+        "Gemini", "ChatGPT", "Claude", "Grok", "Groq", "DeepSeek", "OpenRouter", "Custom"};
+    // v3.40 Groq free-plan models (verified 2026-12-22): fast text default,
+    // stronger text fallback, multimodal model for screenshot vision.
+    public static final String[] GROQ_MODELS = {
+        "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"};
+    public static final String GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 
     /** Unknown/legacy values fall back to Gemini (the previous default). */
     public static String normalizeProvider(String v) {
@@ -49,6 +54,7 @@ public class Prefs {
             case "openai": return "gpt-4o-mini";
             case "claude": return "claude-sonnet-4-5";
             case "grok": return "grok-4";
+            case "groq": return "openai/gpt-oss-20b";
             case "deepseek": return "deepseek-chat";
             case "openrouter": return "openai/gpt-4o-mini";
             case "custom": return "";
@@ -63,6 +69,7 @@ public class Prefs {
             case "openai": return "https://api.openai.com/v1";
             case "claude": return "https://api.anthropic.com/v1";
             case "grok": return "https://api.x.ai/v1";
+            case "groq": return "https://api.groq.com/openai/v1";
             case "deepseek": return "https://api.deepseek.com/v1";
             case "openrouter": return "https://openrouter.ai/api/v1";
             case "custom": return "";
