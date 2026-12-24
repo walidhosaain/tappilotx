@@ -782,18 +782,58 @@ public class PhoneAccessService extends AccessibilityService {
         return "down";
     }
 
-    /** Gesture endpoints {x1,y1,x2,y2} as screen fractions for a CONTENT
-     *  direction. Finger moves OPPOSITE to content travel:
-     *  scroll down (see below) = finger swipes UP 75% -> 35% height;
-     *  scroll up (see above) = finger swipes DOWN 40% -> 75%, starting
-     *  mid-screen so it never enters the top pull-to-refresh zone. */
-    public static float[] scrollGestureFractions(String contentDirection) {
-        switch (normalizeContentDirection(contentDirection)) {
-            case "up":    return new float[]{0.5f, 0.40f, 0.5f, 0.75f};
-            case "left":  return new float[]{0.2f, 0.5f, 0.8f, 0.5f};
-            case "right": return new float[]{0.8f, 0.5f, 0.2f, 0.5f};
-            default:      return new float[]{0.5f, 0.75f, 0.5f, 0.35f}; // down
+    // ---- v3.43 controlled scroll (Walid phone test 2026-12-24) ----
+    // Problems: node ACTION_SCROLL jumps a full page (items skipped in
+    // lists), LLM coordinate swipes could be diagonal (drift left/right),
+    // and the 380ms gesture + cursor/verify waits felt laggy on YouTube.
+    // Fix: every scroll is a straight-line gesture (constant x for
+    // vertical, constant y for horizontal) centred in the largest
+    // scrollable element, small by default, faster only on text-only
+    // screens with (almost) nothing actionable to tap.
+    public volatile String lastScrollInfo = "";
+
+    /** Text-only screen = at most 2 actionable elements in viewport. */
+    public static boolean isFastScroll(int actionableCount) {
+        return actionableCount <= 2;
+    }
+    /** Fraction of the scrollable viewport travelled per scroll. */
+    public static float scrollAmountFraction(int actionableCount, float distanceScale) {
+        float base = isFastScroll(actionableCount) ? 0.68f : 0.40f;
+        return Math.max(0.15f, Math.min(0.85f, base * Math.max(0.5f, distanceScale)));
+    }
+    public static long scrollDurationMs(int actionableCount) {
+        return isFastScroll(actionableCount) ? 240 : 220;
+    }
+    /** Straight-line endpoints {x1,y1,x2,y2} in pixels for a CONTENT
+     *  direction inside bounds (l,t,r,b). Vertical: x1==x2==centre x.
+     *  Horizontal: y1==y2==centre y. No diagonal component, ever. */
+    public static float[] scrollEndpoints(String contentDirection, int actionableCount,
+            float distanceScale, int l, int t, int r, int b) {
+        String dir = normalizeContentDirection(contentDirection);
+        float cx = (l + r) / 2f, cy = (t + b) / 2f;
+        float frac = scrollAmountFraction(actionableCount, distanceScale);
+        float dx = (r - l) * frac / 2f, dy = (b - t) * frac / 2f;
+        switch (dir) {
+            case "up":    return new float[]{cx, cy - dy, cx, cy + dy};
+            case "left":  return new float[]{cx - dx, cy, cx + dx, cy};
+            case "right": return new float[]{cx + dx, cy, cx - dx, cy};
+            default:      return new float[]{cx, cy + dy, cx, cy - dy}; // down
         }
+    }
+    /** Snap an arbitrary swipe to its dominant axis (straight line). */
+    public static float[] straightenSwipe(float x1, float y1, float x2, float y2) {
+        if (Math.abs(x2 - x1) > Math.abs(y2 - y1)) {
+            float y = (y1 + y2) / 2f;
+            return new float[]{x1, y, x2, y};
+        }
+        float x = (x1 + x2) / 2f;
+        return new float[]{x, y1, x, y2};
+    }
+    /** Legacy fractions kept for compatibility: now the small-scroll
+     *  straight geometry (40% viewport, centred). */
+    public static float[] scrollGestureFractions(String contentDirection) {
+        float[] e = scrollEndpoints(contentDirection, 99, 1f, 0, 0, 1000, 1000);
+        return new float[]{e[0] / 1000f, e[1] / 1000f, e[2] / 1000f, e[3] / 1000f};
     }
 
     /** Scroll toward a CONTENT direction (down = reveal below). */
@@ -803,46 +843,57 @@ public class PhoneAccessService extends AccessibilityService {
     public boolean scrollContent(String direction, float distanceScale) {
         return scrollContent(direction, distanceScale, false);
     }
-    /** nodeOnly: scrollable node's own action only, no swipe gesture. */
+    /** nodeOnly kept for call-site compatibility: v3.43 still uses the
+     *  controlled straight gesture (a node ACTION_SCROLL jumps a full
+     *  page and skips list items); node action is only the fallback if
+     *  the gesture itself is rejected. No screenshot/coordinate tap. */
     public boolean scrollContent(String direction, float distanceScale, boolean nodeOnly) {
         String dir = normalizeContentDirection(direction);
-        boolean horizontal = "left".equals(dir) || "right".equals(dir);
-        if (nodeOnly) {
-            for (Element e : elements()) {
-                if (!e.scrollable) continue;
+        int w = screenWidth(), h = screenHeight();
+        int actionable = 0;
+        Rect best = null; long bestArea = 0;
+        for (Element e : elements()) {
+            if (e.enabled && (e.clickable || e.checkable || e.editable)
+                    && e.bounds.width() > 0 && e.bounds.height() > 0
+                    && e.bounds.bottom > 0 && e.bounds.top < h)
+                actionable++;
+            if (e.scrollable && e.bounds.width() > w / 4 && e.bounds.height() > h / 6) {
+                long area = (long) e.bounds.width() * e.bounds.height();
+                if (area > bestArea) { bestArea = area; best = e.bounds; }
+            }
+        }
+        // Centre inside the scrollable element, clamped to safe zones
+        // (never top pull-to-refresh / edge-gesture strips).
+        int l = best != null ? Math.max(best.left, (int) (w * 0.08f)) : (int) (w * 0.08f);
+        int r = best != null ? Math.min(best.right, (int) (w * 0.92f)) : (int) (w * 0.92f);
+        int t = best != null ? Math.max(best.top, (int) (h * 0.15f)) : (int) (h * 0.15f);
+        int b = best != null ? Math.min(best.bottom, (int) (h * 0.90f)) : (int) (h * 0.90f);
+        if (r - l < w / 5 || b - t < h / 6) { // degenerate bounds: screen
+            l = (int) (w * 0.08f); r = (int) (w * 0.92f);
+            t = (int) (h * 0.15f); b = (int) (h * 0.90f);
+        }
+        float[] e = scrollEndpoints(dir, actionable, distanceScale, l, t, r, b);
+        long dur = scrollDurationMs(actionable);
+        boolean fast = isFastScroll(actionable);
+        lastScrollInfo = "scroll " + dir + " " + (fast
+                ? "fast (text only, " + actionable + " actionable)"
+                : "small (options visible, " + actionable + " actionable)")
+            + ", straight " + Math.round(scrollAmountFraction(actionable, distanceScale) * 100)
+            + "% viewport, " + dur + "ms";
+        long t0 = System.currentTimeMillis();
+        boolean ok = swipe(e[0], e[1], e[2], e[3], dur);
+        if (!ok) { // gesture rejected: node action as last resort
+            for (Element el : elements()) {
+                if (!el.scrollable) continue;
                 int action = ("down".equals(dir) || "right".equals(dir))
                     ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                     : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-                if (e.node.performAction(action)) return true;
+                if (el.node.performAction(action)) { ok = true; break; }
             }
-            return false;
+            if (ok) lastScrollInfo += " (node fallback)";
         }
-        // Prefer a scrollable node's own action for vertical paging.
-        // Horizontal (tabs/pictures) always uses a mid-screen gesture:
-        // node FORWARD/BACKWARD is ambiguous for horizontal pagers.
-        if (!horizontal && distanceScale <= 1f) {
-            for (Element e : elements()) {
-                if (!e.scrollable) continue;
-                int action = "down".equals(dir)
-                    ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                    : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-                if (e.node.performAction(action)) return true;
-            }
-        }
-        int w = screenWidth(), h = screenHeight();
-        float[] f = scrollGestureFractions(dir);
-        float cx = (f[0] + f[2]) / 2f, cy = (f[1] + f[3]) / 2f;
-        float x1 = cx + (f[0] - cx) * distanceScale;
-        float y1 = cy + (f[1] - cy) * distanceScale;
-        float x2 = cx + (f[2] - cx) * distanceScale;
-        float y2 = cy + (f[3] - cy) * distanceScale;
-        // Keep starts mid-screen: never top pull-refresh / edge-gesture zones.
-        x1 = clamp01(x1, 0.08f, 0.92f); x2 = clamp01(x2, 0.08f, 0.92f);
-        y1 = clamp01(y1, 0.18f, 0.88f); y2 = clamp01(y2, 0.18f, 0.88f);
-        return swipe(w * x1, h * y1, w * x2, h * y2, horizontal ? 300 : 380);
-    }
-    private static float clamp01(float v, float lo, float hi) {
-        return Math.max(lo, Math.min(hi, v));
+        lastScrollInfo += ", took " + (System.currentTimeMillis() - t0) + "ms";
+        return ok;
     }
 
     public boolean scrollDown() { return scrollContent("down"); }

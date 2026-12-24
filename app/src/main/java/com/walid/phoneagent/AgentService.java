@@ -229,6 +229,11 @@ public class AgentService extends Service implements VoiceController.Host {
         + "scroll_left = see content/tabs/pictures to the LEFT (finger swipes right); "
         + "scroll_right = see content to the RIGHT, next tab/picture (finger swipes left). "
         + "Moving right / next picture or tab ('dan dike', 'porer picture/tab') = scroll_right.\n"
+        + "- SCROLL AMOUNT is automatic (v3.43): small straight scrolls when options/buttons "
+        + "are visible (lists: nothing gets skipped), faster only on text-only screens. "
+        + "After each list action (e.g. unfollow) the list shifts: re-read the elements, "
+        + "act on the next visible item, scroll small only when no actionable item remains "
+        + "visible; never scroll twice in a row without re-reading.\n"
         + "- swipe: explicit FINGER direction in text=up|down|left|right (finger up reveals "
         + "below), or exact coordinates x,y -> x2,y2. Prefer scroll_down/scroll_up for paging.\n"
         + "- open_app: app = visible app name or package name.\n"
@@ -3339,30 +3344,33 @@ public class AgentService extends Service implements VoiceController.Host {
                         return access.swipeFinger(text)
                             ? "swiped finger " + text.trim().toLowerCase(Locale.US)
                             : "FAILED swipe " + text;
-                    return access.swipe((float) sx, (float) sy, (float) ex, (float) ey, 350)
-                        ? "swiped" : "FAILED swipe";
+                    float[] st = PhoneAccessService.straightenSwipe(
+                        (float) sx, (float) sy, (float) ex, (float) ey);
+                    return access.swipe(st[0], st[1], st[2], st[3], 240)
+                        ? "swiped (straightened to dominant axis, no diagonal drift)"
+                        : "FAILED swipe";
                 }
                 case "scroll_down":
                     return access.scrollContent("down", 1f, a11yOnly)
-                        ? "scrolled down (finger swiped up, content below revealed)"
+                        ? access.lastScrollInfo + " — scrolled down (finger swiped up, content below revealed)"
                         : "FAILED scroll_down";
                 case "scroll_up":
                     return access.scrollContent("up", 1f, a11yOnly)
-                        ? "scrolled up (finger swiped down from mid-screen, content above revealed)"
+                        ? access.lastScrollInfo + " — scrolled up (finger swiped down from mid-screen, content above revealed)"
                         : "FAILED scroll_up";
                 case "scroll_left":
                     return access.scrollContent("left", 1f, a11yOnly)
-                        ? "scrolled left (finger swiped right, content/tab/picture left revealed)"
+                        ? access.lastScrollInfo + " — scrolled left (finger swiped right, content/tab/picture left revealed)"
                         : "FAILED scroll_left";
                 case "scroll_right":
                     return access.scrollContent("right", 1f, a11yOnly)
-                        ? "scrolled right (finger swiped left, next content/tab/picture revealed)"
+                        ? access.lastScrollInfo + " — scrolled right (finger swiped left, next content/tab/picture revealed)"
                         : "FAILED scroll_right";
                 case "scroll": {
                     String dir = PhoneAccessService.normalizeContentDirection(
                         text.isEmpty() ? "down" : text);
                     return access.scrollContent(dir, 1f, a11yOnly)
-                        ? "scrolled " + dir + " (content direction)"
+                        ? access.lastScrollInfo + " — scrolled " + dir + " (content direction)"
                         : "FAILED scroll " + dir;
                 }
                 case "back": return access.global(AccessibilityService.GLOBAL_ACTION_BACK) ? "back" : "FAILED back";
@@ -3497,10 +3505,11 @@ public class AgentService extends Service implements VoiceController.Host {
         // v3.25: poll for the change instead of a fixed 1s sleep —
         // most taps land in ~250ms, so steps finish sooner.
         String after = beforeScreen; String afterPkg = beforePkg;
-        long waitMs = installish ? 1800 : downloadish ? 4000 : 700;
+        boolean scrollAction = action.startsWith("scroll") || action.equals("swipe");
+        long waitMs = installish ? 1800 : downloadish ? 4000 : scrollAction ? 450 : 700;
         long deadline = System.currentTimeMillis() + waitMs;
         while (true) {
-            sleep(120);
+            sleep(scrollAction ? 60 : 120);
             after = access.snapshot();
             afterPkg = access.foregroundPackage();
             if (after.hashCode() != beforeScreen.hashCode()
@@ -3529,7 +3538,7 @@ public class AgentService extends Service implements VoiceController.Host {
             try { ok = access.scrollContent(dir, 1.5f); }
             finally { setOverlayVisible(true); }
             if (ok) {
-                sleep(1100);
+                sleep(350);
                 String afterS = access.snapshot();
                 if (afterS.hashCode() != beforeScreen.hashCode()
                         && !looksLikeRefresh(afterS))
@@ -4716,16 +4725,18 @@ public class AgentService extends Service implements VoiceController.Host {
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
         String dir = PhoneAccessService.normalizeContentDirection(contentDirection);
-        moveCursorTo(screenW * 0.5f, screenH * 0.52f, "", false);
+        // v3.43: no glide/sleep before scrolling (YouTube lag) — wheel
+        // animation is posted instantly at screen centre, scroll starts now.
         main.post(() -> {
             if (cursorView != null) {
+                cursorX = screenW * 0.5f; cursorY = screenH * 0.52f;
+                positionCursorWindow();
                 cursorView.wheelDir = "up".equals(dir) || "left".equals(dir) ? -1 : 1;
-                cursorView.wheelUntil = System.currentTimeMillis() + 950;
+                cursorView.wheelUntil = System.currentTimeMillis() + 500;
                 cursorView.invalidate();
             }
         });
         log("• Mouse scroll " + dir + "…");
-        sleep(260);
     }
 
     /** Position the mouse for the chosen action before it executes. */

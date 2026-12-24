@@ -64,7 +64,7 @@ completion with visible evidence.
 | | |
 |---|---|
 | Package | `com.walid.phoneagent` |
-| Version | 3.42 (versionCode 53) |
+| Version | 3.43 (versionCode 54) |
 | Min / target SDK | 26 (Android 8.0) / 34 (Android 14) |
 | Language | Java (no Kotlin rewrite), manual build — no Gradle needed |
 | UI | Black-and-white liquid glass with a small blue accent, all-English |
@@ -268,7 +268,7 @@ Key source files (all Java, `app/src/main/java/com/walid/phoneagent/`):
 
 ### 1. Install
 
-Download **`TapPilotX v3.42.apk`** from the
+Download **`TapPilotX v3.43.apk`** from the
 [latest release](../../releases/latest) and install it. Updating over
 an older TapPilotX/Phone Agent build keeps your API key and data
 (same package and signer).
